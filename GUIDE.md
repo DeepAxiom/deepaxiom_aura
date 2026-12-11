@@ -1142,6 +1142,26 @@ message it sends is automatically chained to the one that caused it and given an
 idempotency key. Handlers should be idempotent — delivery is at-least-once by
 contract.
 
+**An Expertise that acts can tell what it was handed.** A delivery into a
+`motor.*` Expertise carries the hash of the ledger entry that sealed it, and
+the handler reads it as `ctx.receipt` — empty on every delivery that is not a
+sealed effect. So the code that is about to touch the world can refuse what the
+node did not authorize and record, and can carry the reference into whatever it
+acts on, where it will sit next to that system's own log:
+
+```python
+@skill.on("plan_in")
+async def apply(ctx: Context) -> None:
+    if not ctx.receipt:
+        await ctx.error("result_out", "not a sealed effect; nothing was done")
+        return
+    cluster.apply(ctx.payload, approval=f"aura:{ctx.receipt}")
+```
+
+`GET /v1/ledger/entries/<receipt>` is the entry it names. It is a reference and
+not a credential; the [credential broker](#the-credential-broker) is what
+exchanges one for a secret.
+
 ### Expertises outlive their node
 
 The other half of "Expertises connect *out*": they reconnect forever by contract,

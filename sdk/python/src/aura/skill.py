@@ -217,6 +217,29 @@ class Context:
         return DeliveryRef(session=self._incoming.session, id=self._incoming.id,
                            node=self._incoming.node, port=self._incoming.port)
 
+    @property
+    def receipt(self) -> str:
+        """The ledger receipt of the effect this delivery is, or ``""``.
+
+        The kernel attaches one only to a delivery into a `motor.*` Expertise:
+        the hash of the ledger entry that sealed that effect (C4). So a handler
+        that acts on the world can tell a delivery the node authorized and
+        recorded from one it did not, and can carry the reference into whatever
+        it acts on::
+
+            if not ctx.receipt:
+                raise PermissionError("not a sealed effect; refusing to act")
+            cluster.apply(plan, approval=f"aura:{ctx.receipt}")
+
+        Empty on every other delivery, and on an effect the node could not seal
+        while its policy says `on_seal_failure: deliver`. It is a reference, not
+        a credential: `GET /v1/ledger/entries/<hash>` is the entry it names,
+        `GET /v1/ledger/receipt/<hash>` the portable evidence for that one effect
+        once a signed checkpoint covers it, and the credential broker is what
+        exchanges it for a secret.
+        """
+        return self._incoming.receipt
+
     # --- time and priority (C2 rules 7 and 9) --------------------------------
     #
     # The contract has always said an Expertise is "expected to degrade" as its

@@ -1120,6 +1120,26 @@ causalmente), `status`, `error` y `done`; cada mensaje que envía queda
 automáticamente encadenado al que lo causó y recibe una clave de idempotencia.
 Los handlers deben ser idempotentes — la entrega es at-least-once por contrato.
 
+**Un Expertise que actúa puede saber qué le entregaron.** Una entrega a un
+Expertise `motor.*` lleva el hash de la entrada del ledger que la selló, y el
+handler lo lee como `ctx.receipt` — vacío en toda entrega que no es un efecto
+sellado. Así el código que está por tocar el mundo puede rechazar lo que el
+nodo no autorizó ni registró, y puede llevar la referencia a aquello sobre lo
+que actúa, donde quedará junto al log de ese sistema:
+
+```python
+@skill.on("plan_in")
+async def apply(ctx: Context) -> None:
+    if not ctx.receipt:
+        await ctx.error("result_out", "no es un efecto sellado; no se hizo nada")
+        return
+    cluster.apply(ctx.payload, approval=f"aura:{ctx.receipt}")
+```
+
+`GET /v1/ledger/entries/<recibo>` es la entrada que nombra. Es una referencia y
+no una credencial; el [broker de credenciales](#el-broker-de-credenciales) es
+lo que cambia una por un secreto.
+
 ### Los Expertises sobreviven a su nodo
 
 La otra mitad de "los Expertises se conectan *hacia fuera*": reconectan para
