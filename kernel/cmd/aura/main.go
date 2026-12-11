@@ -149,6 +149,7 @@ Usage:
           [--open-witness] [--session-mailbox 1024]
           [--otlp http://collector:4318] [--otlp-sample 0.1]
           [--inference-url http://127.0.0.1:8000/v1] [--inference-priority vllm|sglang]
+          [--inference-provider openai]
   aura demo [--sessions 300] [--headless]     a node under fire, measured: http://127.0.0.1:7700
   aura chat ["message"] [--graph chat] [--port 9080]
   aura do "natural-language goal" [--yes] [--port 9080]
@@ -284,6 +285,10 @@ func cmdUp(args []string) {
 			"(highest first). Empty sends none. Only for an engine started to honour it: vLLM "+
 			"answers a non-zero priority with an error unless launched with "+
 			"--scheduling-policy priority")
+	inferenceProvider := fs.String("inference-provider", "",
+		"what to call that engine in exported traces (gen_ai.provider.name): vllm, llama.cpp, "+
+			"ollama, openai... Empty says openai, which names the API the node speaks to the "+
+			"engine and not who serves it; the engine's address is on the span either way")
 	noAuth := fs.Bool("no-auth", false, "disable the bearer token (single-user loopback nodes only)")
 	pprofAddr := fs.String("pprof", "", "expose Go profiling on this address (e.g. 127.0.0.1:6060); off by default")
 	withExamples := fs.Bool("with-examples", false,
@@ -378,6 +383,7 @@ func cmdUp(args []string) {
 		InferenceURL:      firstNonEmpty(*inferenceURL, os.Getenv("AURA_ENGINE_URL")),
 		InferenceKey:      os.Getenv("AURA_ENGINE_API_KEY"),
 		InferencePriority: *inferencePriority,
+		InferenceProvider: *inferenceProvider,
 	})
 	if errors.Is(err, lease.ErrStandbyStopped) {
 		fmt.Println("  stopped while standing by; nothing was taken over")

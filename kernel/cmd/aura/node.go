@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"aura/kernel/internal/approvals"
@@ -105,9 +106,12 @@ type nodeOptions struct {
 	// InferenceKey is the engine's own credential, if it wants one.
 	// InferencePriority names how the engine spells a request's priority
 	// ("vllm" or "sglang"); empty for an engine with no such field.
+	// InferenceProvider is what exported traces call the engine; empty means
+	// "openai", the API the node speaks to it.
 	InferenceURL      string
 	InferenceKey      string
 	InferencePriority string
+	InferenceProvider string
 	Log               *slog.Logger
 }
 
@@ -397,10 +401,24 @@ func buildNode(opt nodeOptions) (*node, error) {
 	}
 
 	if opt.InferenceURL != "" {
-		plane, err := infer.New(infer.Config{
+		// The plane is built before it can say where its engine is, and the
+		// span wants the engine's address, hence the variable.
+		var plane *infer.Plane
+		cfg := infer.Config{
 			Upstream: opt.InferenceURL, APIKey: opt.InferenceKey,
 			Priority: opt.InferencePriority, Version: version, Log: log,
-		}, gateway.InferenceResolver(mgr))
+		}
+		if traces != nil {
+			provider := strings.TrimSpace(opt.InferenceProvider)
+			if provider == "" {
+				provider = "openai"
+			}
+			cfg.OnFinish = func(f infer.Finished) {
+				host, port := plane.UpstreamAddr()
+				traces.ObserveInference(inferenceSpan(f, provider, host, port))
+			}
+		}
+		plane, err = infer.New(cfg, gateway.InferenceResolver(mgr))
 		if err != nil {
 			return fail(err)
 		}
@@ -418,6 +436,29 @@ func buildNode(opt nodeOptions) (*node, error) {
 		Token: token, Created: created,
 		scheme: scheme, wsScheme: wsScheme, port: opt.Port,
 	}, nil
+}
+
+// inferenceSpan turns what the inference plane saw of one request into what
+// the trace exporter is given. The route becomes the operation name of the
+// GenAI semantic conventions where they have one for it; reranking has none,
+// and is called what the route is called.
+func inferenceSpan(f infer.Finished, provider, host string, port int) otel.Inference {
+	operation := f.Route
+	switch f.Route {
+	case "chat/completions":
+		operation = "chat"
+	case "completions":
+		operation = "text_completion"
+	}
+	return otel.Inference{
+		Session: f.Session, Delivery: f.Delivery, Graph: f.Graph,
+		Operation: operation, Provider: provider, Model: f.Model, Stream: f.Stream,
+		Start: f.Sent, End: f.Ended, FirstChunk: f.FirstToken,
+		UsageReported: f.Usage.Reported,
+		Input:         f.Usage.Input, Output: f.Usage.Output, Cached: f.Usage.Cached,
+		Status: f.Status, Stopped: f.Stopped,
+		ServerAddress: host, ServerPort: port,
+	}
 }
 
 // nopWriter swallows log output for a caller that did not ask for any. An

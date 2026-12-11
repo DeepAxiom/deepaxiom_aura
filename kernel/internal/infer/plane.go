@@ -131,10 +131,39 @@ type Config struct {
 	// Version identifies the node to the engine.
 	Version string
 	Log     *slog.Logger
+	// OnFinish, when set, is told about every request the node sent to its
+	// engine once that request is over, however it ended. It is called on
+	// the request's own goroutine and must not block.
+	OnFinish func(Finished)
 
 	// Transport and Now are for tests.
 	Transport http.RoundTripper
 	Now       func() time.Time
+}
+
+// Finished is one request after it ended, as the node saw it: what was
+// asked, of which model, for which delivery, and what the engine reported.
+// Nothing of the request's content is in it.
+type Finished struct {
+	// Session, Delivery and Graph are empty for a request that named no
+	// delivery.
+	Session, Delivery, Graph string
+	// Route is the path under the plane's mount point: chat/completions,
+	// completions, embeddings or rerank.
+	Route string
+	// Model is the model the request named, or "".
+	Model  string
+	Stream bool
+	// Sent is when the node passed the request to the engine, Ended when the
+	// response finished or was cut, FirstToken when the first content came
+	// (zero when none did).
+	Sent, Ended, FirstToken time.Time
+	Usage                   Usage
+	// Status is the engine's HTTP status, 0 when it never answered.
+	Status int
+	// Stopped is one of the Stop* kinds when the node ended the request
+	// early, and "" otherwise.
+	Stopped string
 }
 
 // DefaultMaxBody is generous on purpose: a vision request carries its images
@@ -153,6 +182,7 @@ type Plane struct {
 	now          func() time.Time
 	client       *http.Client
 	resolve      Resolver
+	onFinish     func(Finished)
 
 	// usageSupported is whether the engine accepts `stream_options`. Assumed
 	// until an engine says otherwise with a 400, then remembered: asking again
@@ -210,6 +240,7 @@ func New(cfg Config, resolve Resolver) (*Plane, error) {
 		prioritySign: sign, priorityName: strings.ToLower(strings.TrimSpace(cfg.Priority)),
 		maxBody: cfg.MaxBodyBytes, version: cfg.Version,
 		log: cfg.Log, now: cfg.Now, resolve: resolve,
+		onFinish: cfg.OnFinish,
 		inflight: map[uint64]*request{},
 	}
 	if p.maxBody <= 0 {
@@ -254,6 +285,19 @@ func prioritySign(name string) (int, error) {
 
 // Upstream is the engine this plane forwards to, without credentials.
 func (p *Plane) Upstream() string { return p.upstream.Redacted() }
+
+// UpstreamAddr is the engine's host and port, the port taken from the scheme
+// when the URL names none.
+func (p *Plane) UpstreamAddr() (host string, port int) {
+	host = p.upstream.Hostname()
+	if n, err := strconv.Atoi(p.upstream.Port()); err == nil {
+		return host, n
+	}
+	if p.upstream.Scheme == "https" {
+		return host, 443
+	}
+	return host, 80
+}
 
 // routes maps what a caller asks this node for to what it asks the engine
 // for. generative marks the ones that produce tokens and may stream.
@@ -402,6 +446,23 @@ func (p *Plane) Serve(w http.ResponseWriter, r *http.Request, who Who, route str
 	sent := p.now()
 	p.stats.prepareMicros.Add(uint64(sent.Sub(arrived).Microseconds()))
 	p.stats.prepared.Add(1)
+	done := Finished{Route: route, Stream: stream, Sent: sent}
+	if attributed {
+		done.Session, done.Delivery, done.Graph = res.Session, ref.Delivery, res.Graph
+	}
+	if raw, ok := b.get("model"); ok {
+		_ = json.Unmarshal(raw, &done.Model)
+	}
+	report := func(status int, kind string, obs *observation) {
+		if p.onFinish == nil {
+			return
+		}
+		done.Ended, done.Status, done.Stopped = p.now(), status, kind
+		if obs != nil {
+			done.FirstToken, done.Usage = obs.firstToken, obs.usage
+		}
+		p.onFinish(done)
+	}
 	g.inflight.Add(1)
 	defer g.inflight.Add(-1)
 
@@ -433,6 +494,7 @@ func (p *Plane) Serve(w http.ResponseWriter, r *http.Request, who Who, route str
 		kind := p.stopKind(ctx, r, res.Deadline)
 		g.finish(kind, false)
 		p.stats.stopped(kind)
+		report(0, kind, nil)
 		switch kind {
 		case StopCaller:
 			// Nobody to answer.
@@ -486,6 +548,7 @@ func (p *Plane) Serve(w http.ResponseWriter, r *http.Request, who Who, route str
 	if !obs.firstToken.IsZero() {
 		g.firstToken.observe(obs.firstToken.Sub(sent))
 	}
+	report(resp.StatusCode, kind, &obs)
 	p.log.Debug("inference relayed",
 		"id", id, "route", route, "graph", res.Graph, "session", res.Session,
 		"attributed", attributed, "verified", res.Verified, "status", resp.StatusCode,

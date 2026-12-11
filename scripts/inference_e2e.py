@@ -26,6 +26,9 @@ It checks:
     the engine;
   - a client's cancel closes the request at the engine — and how long that took;
   - a deadline closes it too;
+  - a tracing backend is sent one inference span per request, named and
+    attributed as the OpenTelemetry GenAI conventions say, hanging off the
+    span of the delivery it was made for, and with nothing of the prompt in it;
   - a node stopped mid-generation cuts the request and exits inside its drain
     window — and how long that took;
   - what going through the node costs, per request, against the same engine
@@ -196,6 +199,72 @@ class Engine:
         return None
 
 
+# --------------------------------------------------------------------------- collector
+
+class Collector:
+    """An OTLP/HTTP trace collector that keeps every span it is sent."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.spans: list[dict] = []
+        self.raw: list[str] = []
+        collector = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args) -> None:  # noqa: D401 - quiet
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802 - http.server's name
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.path == "/v1/traces":
+                    doc = json.loads(raw or b"{}")
+                    with collector.lock:
+                        collector.raw.append(raw.decode("utf-8", "replace"))
+                        for rs in doc.get("resourceSpans", []):
+                            for ss in rs.get("scopeSpans", []):
+                                collector.spans.extend(ss.get("spans", []))
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @staticmethod
+    def attrs(span: dict) -> dict:
+        out = {}
+        for a in span.get("attributes", []):
+            value = a.get("value") or {}
+            out[a.get("key")] = next(iter(value.values()), None)
+        return out
+
+    def all(self) -> list[dict]:
+        with self.lock:
+            return list(self.spans)
+
+    def inference(self, **want) -> list[dict]:
+        """The inference spans whose attributes include all of want."""
+        found = []
+        for span in self.all():
+            a = self.attrs(span)
+            if "gen_ai.operation.name" in a and all(a.get(k.replace("__", ".")) == v for k, v in want.items()):
+                found.append(span)
+        return found
+
+    def wait_inference(self, limit: float = 10.0, **want) -> list[dict]:
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            found = self.inference(**want)
+            if found:
+                return found
+            time.sleep(0.05)
+        return []
+
+
 # --------------------------------------------------------------------------- Expertise
 
 EXPERTISE = textwrap.dedent('''
@@ -282,9 +351,10 @@ def manifest(name: str) -> str:
 # --------------------------------------------------------------------------- the run
 
 class Node:
-    def __init__(self, binary: str, port: int, data: str, logs: str, engine: Engine) -> None:
+    def __init__(self, binary: str, port: int, data: str, logs: str, engine: Engine,
+                 collector: Collector) -> None:
         self.binary, self.port, self.data, self.logs = binary, port, data, logs
-        self.engine = engine
+        self.engine, self.collector = engine, collector
         self.proc: subprocess.Popen | None = None
         self.token = ""
 
@@ -300,7 +370,8 @@ class Node:
     def start(self) -> None:
         self.proc = subprocess.Popen(
             [self.binary, "up", "--port", str(self.port), "--data", self.data,
-             "--inference-url", self.engine.url, "--inference-priority", "vllm"],
+             "--inference-url", self.engine.url, "--inference-priority", "vllm",
+             "--inference-provider", "vllm", "--otlp", self.collector.url],
             stdout=open(os.path.join(self.logs, "node.log"), "a"), stderr=subprocess.STDOUT,
             env=dict(os.environ, AURA_ENGINE_API_KEY="engine-key"))
         start = time.monotonic()
@@ -413,7 +484,7 @@ def graph_ir(graph_id: str, node: str, **edge) -> dict:
     }
 
 
-async def scenarios(node: Node, engine: Engine, check: Check, results: dict) -> None:
+async def scenarios(node: Node, engine: Engine, collector: Collector, check: Check, results: dict) -> None:
     for gid, ref, edge in (
         ("talk", "talker", {"priority": 7}),
         ("talk-deadline", "talker", {"deadline_ms": 1200}),
@@ -463,6 +534,40 @@ async def scenarios(node: Node, engine: Engine, check: Check, results: dict) -> 
           (g.get("input_tokens"), g.get("cached_input_tokens"), g.get("output_tokens")) == (40, 32, 2),
           str(g))
     check("and a first-token time", (g.get("first_token") or {}).get("count") == 1, str(g.get("first_token")))
+
+    # ------------------------------------------------------------ what a tracing backend is told
+    print("\nWhat a tracing backend is told about it")
+    spans = collector.wait_inference(aura__graph="talk")
+    check("one inference span was exported for the request", len(spans) == 1, f"{len(spans)} span(s)")
+    if spans:
+        span, a = spans[0], Collector.attrs(spans[0])
+        check("named for the operation and the model, with the node as the engine's client",
+              span.get("name") == "chat e2e-model" and span.get("kind") == 3,
+              f"{span.get('name')!r} kind {span.get('kind')}")
+        check("carrying the attributes the GenAI conventions require: operation and provider",
+              (a.get("gen_ai.operation.name"), a.get("gen_ai.provider.name")) == ("chat", "vllm"), str(a))
+        check("the model asked for, and that the request streamed",
+              a.get("gen_ai.request.model") == "e2e-model" and a.get("gen_ai.request.stream") is True, str(a))
+        check("what the engine counted: 40 in, 2 out, 32 read from its cache",
+              (a.get("gen_ai.usage.input_tokens"), a.get("gen_ai.usage.output_tokens"),
+               a.get("gen_ai.usage.cache_read.input_tokens")) == ("40", "2", "32"), str(a))
+        ttfc = a.get("gen_ai.response.time_to_first_chunk")
+        check("how long the first chunk took, in seconds",
+              isinstance(ttfc, (int, float)) and 0 < ttfc < 5, repr(ttfc))
+        check("and where the engine is",
+              a.get("server.address") == "127.0.0.1" and a.get("server.port") == str(engine.port), str(a))
+        check("with no error on a request that completed",
+              "error.type" not in a and "status" not in span, str(a.get("error.type")))
+        by_id = {s.get("spanId"): s for s in collector.all()}
+        parent = by_id.get(span.get("parentSpanId"))
+        pa = Collector.attrs(parent) if parent else {}
+        check("it hangs off the span of the delivery the Expertise was handed",
+              parent is not None and (pa.get("aura.node"), pa.get("aura.port")) == ("talker", "text_in")
+              and pa.get("aura.envelope_id") == a.get("aura.delivery"),
+              f"parent {span.get('parentSpanId')}: {pa}")
+        check("in the same trace", parent is not None and parent.get("traceId") == span.get("traceId"),
+              f"{span.get('traceId')} vs {parent.get('traceId') if parent else None}")
+        check("and nothing of the prompt is in it", "hello" not in json.dumps(span), json.dumps(span)[:300])
 
     # ------------------------------------------------------------ someone else's delivery
     print("\nA request under another Expertise's delivery")
@@ -516,6 +621,18 @@ async def scenarios(node: Node, engine: Engine, check: Check, results: dict) -> 
     stopped = node.stats().get("stopped") or {}
     check("and counted as a deadline", stopped.get("deadline", 0) >= 1, str(stopped))
     engine.hold.clear()
+
+    # The two requests the node cut say so in their spans, each with its reason.
+    cut = collector.wait_inference(error__type="chain_cancelled")
+    check("the cancelled request's span says it was cancelled, as an error",
+          len(cut) == 1 and (cut[0].get("status") or {}).get("code") == 2, f"{len(cut)} span(s)")
+    late = collector.wait_inference(error__type="deadline")
+    check("and the late one's says deadline",
+          len(late) == 1 and Collector.attrs(late[0]).get("aura.graph") == "talk-deadline", f"{len(late)} span(s)")
+    with collector.lock:
+        everything = "".join(collector.raw)
+    check("no message a client sent reached the tracing backend",
+          not any(text in everything for text in ("a long answer please", "you have 1.2 seconds")))
 
     # ------------------------------------------------------------ overhead
     print("\nWhat going through the node costs")
@@ -572,7 +689,8 @@ def main() -> int:
     check = Check()
     results: dict = {}
     engine = Engine()
-    node = Node(binary, args.port, data, logs, engine)
+    collector = Collector()
+    node = Node(binary, args.port, data, logs, engine, collector)
     procs: list[subprocess.Popen] = []
 
     print(f"Inference through the node — {binary}")
@@ -606,7 +724,7 @@ def main() -> int:
             if not node.wait_expertise(f"cognitive.e2e.{name}"):
                 raise SystemExit(f"{name} never registered; see {logs}")
 
-        asyncio.run(scenarios(node, engine, check, results))
+        asyncio.run(scenarios(node, engine, collector, check, results))
 
         # ------------------------------------------------------------ orderly stop
         print("\nA node stopped during a generation")
@@ -663,6 +781,7 @@ def main() -> int:
                 except subprocess.TimeoutExpired:
                     proc.kill()
         engine.server.shutdown()
+        collector.server.shutdown()
         if args.json:
             Path(args.json).write_text(json.dumps(results, indent=2), encoding="utf-8")
         if not check.failed:

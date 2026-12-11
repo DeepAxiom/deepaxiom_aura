@@ -100,6 +100,8 @@ type observed struct {
 	session string
 	raw     []byte
 	ts      int64
+	// inference, when set, is a relayed request rather than an envelope.
+	inference *Inference
 }
 
 // Exporter is safe for concurrent use.
@@ -210,6 +212,24 @@ func (x *Exporter) Observe(session string, envelope []byte, tsMillis int64) {
 	}
 }
 
+// ObserveInference offers one request the node relayed to its engine. It
+// never blocks. A request that belongs to no session has no trace to be part
+// of and is not exported; the node's counters still have it.
+func (x *Exporter) ObserveInference(in Inference) {
+	if x == nil || in.Session == "" {
+		return
+	}
+	if !x.Sampled(in.Session) {
+		x.sampledOut.Add(1)
+		return
+	}
+	select {
+	case x.queue <- observed{session: in.Session, inference: &in}:
+	default:
+		x.dropped.Add(1)
+	}
+}
+
 // Stats snapshots the counters.
 func (x *Exporter) Stats() Stats {
 	if x == nil {
@@ -281,6 +301,13 @@ func (x *Exporter) run() {
 }
 
 func (x *Exporter) span(o observed) map[string]any {
+	if in := o.inference; in != nil {
+		// The delivery's envelope was observed when it was persisted, before
+		// an Expertise could have asked anything about it, so its trace is
+		// already here unless it has aged out of the bounded map.
+		trace, parentKnown := x.seen.get(in.Delivery)
+		return InferenceSpan(*in, trace, in.Delivery != "" && parentKnown)
+	}
 	var e channel.Envelope
 	if json.Unmarshal(o.raw, &e) != nil || e.ID == "" {
 		return nil

@@ -74,14 +74,32 @@ func TestAnAttestedSpanCarriesModelAndUsage(t *testing.T) {
 		Attest: json.RawMessage(`{"engine":"llama.cpp","model":"Qwen/Q","usage":{"input_tokens":900,"output_tokens":40,"cached_input_tokens":768}}`)}
 	span := Span(SpanInput{Session: "s", Envelope: e})
 	want := map[string]string{
-		"gen_ai.system": "llama.cpp", "gen_ai.request.model": "Qwen/Q",
+		"gen_ai.provider.name": "llama.cpp", "gen_ai.request.model": "Qwen/Q",
 		"gen_ai.usage.input_tokens": "900", "gen_ai.usage.output_tokens": "40",
-		"gen_ai.usage.cached_input_tokens": "768", "aura.receipt": "abc123",
+		"gen_ai.usage.cache_read.input_tokens": "768", "aura.receipt": "abc123",
 	}
 	for k, v := range want {
 		if got, _ := attr(span, k); got != v {
 			t.Errorf("%s = %q, want %q", k, got, v)
 		}
+	}
+	// The names this replaced are gone, not kept beside the new ones: a
+	// backend given both would count every token twice.
+	for _, old := range []string{"gen_ai.system", "gen_ai.usage.cached_input_tokens"} {
+		if _, has := attr(span, old); has {
+			t.Errorf("the span still carries %s", old)
+		}
+	}
+	// An attestation does not say what the model was doing, so the span of
+	// the envelope that carries it does not either.
+	if _, has := attr(span, "gen_ai.operation.name"); has {
+		t.Error("an attested envelope's span names an operation nobody declared")
+	}
+	// No cache reported, or a cache that served nothing: no attribute.
+	cold := Span(SpanInput{Session: "s", Envelope: channel.Envelope{ID: "E3", Kind: "data",
+		Attest: json.RawMessage(`{"engine":"e","model":"m","usage":{"input_tokens":5,"output_tokens":1,"cached_input_tokens":0}}`)}})
+	if _, has := attr(cold, "gen_ai.usage.cache_read.input_tokens"); has {
+		t.Error("a cache that served nothing was written as a measurement")
 	}
 	// No usage reported: no usage attributes, rather than zeros that read as
 	// "this reply cost nothing".

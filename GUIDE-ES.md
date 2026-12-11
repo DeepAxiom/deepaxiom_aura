@@ -607,6 +607,7 @@ flota.
 | ↳ `[--standby]` | Queda en espera del nodo dueño de `--data` y toma el relevo cuando muere. No abre nada que el nodo vivo esté escribiendo; en el mismo host un proceso muerto se nota en cerca de una décima de segundo en vez de tras `--lease-ttl`. Ver [Lo que un nodo no sobrevive](#lo-que-un-nodo-no-sobrevive). |
 | ↳ `[--session-mailbox 1024]` | Envelopes que una sesión puede encolar antes de que se frene al Expertise que la alimenta. Cada sesión rutea en su propia cola, así que un consumidor lento no frena a las demás que comparten conexión; `0` restaura el ruteo en línea. Ver [Muchas sesiones a la vez](#muchas-sesiones-a-la-vez). |
 | ↳ `[--otlp <url>] [--otlp-sample 1.0]` | Exporta spans a un collector OTLP/HTTP mientras el nodo corre. Se muestrean sesiones enteras, nunca árboles parciales, y los payloads nunca se exportan. También se lee de `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_HEADERS`. |
+| ↳ `[--inference-url <url>] [--inference-priority vllm\|sglang] [--inference-provider <nombre>]` | Pone al nodo en el camino de la inferencia: la URL base compatible con OpenAI de un motor al que reenvía (también `AURA_ENGINE_URL`; la clave del motor solo desde `AURA_ENGINE_API_KEY`). `--inference-priority` dice cómo escribe ese motor una prioridad; `--inference-provider` es como lo llaman las trazas exportadas. Ver [Inferencia a través del nodo](#inferencia-a-través-del-nodo). |
 | ↳ `[--with-examples] [--examples-dir expertise]` | Arranca también los Expertises de ejemplo de `expertise/`. Opt-in, nunca por defecto: los Expertises de un nodo normalmente los elige un operador, y el kernel es un binario Go que no debería depender de un toolchain de Python. Cada uno se lanza y se observa — el que muere devuelve su propia última línea de stderr, que ante una dependencia ausente es la línea de pip que necesitas. |
 | `aura demo [--versus] [--sessions 300] [--headless] [--engine-url <url>]` | Arranca un nodo y un standby propios, pasa cientos de sesiones por ellos y le hace seis cosas a ese sistema, midiendo. Pantalla en `127.0.0.1:7700`; `--headless` imprime las comprobaciones y sale con error si alguna falló. Ver [Un nodo bajo fuego](#un-nodo-bajo-fuego-aura-demo). `--versus` corre la comparación en su lugar: el mismo trabajo y cuatro ataques sobre un agente corriente y sobre un nodo, lado a lado — [El mismo agente, dos veces](#el-mismo-agente-dos-veces-aura-demo---versus). |
 | `aura status [--port 9080]` | Salud de un nodo en ejecución más sus Expertises conectados. |
@@ -1990,6 +1991,31 @@ El muestreo no toca el registro. Una sesión que quedó fuera del muestreo sigue
 siendo plenamente respondible con `aura why` y `aura trace`; los spans son una
 vista para encontrar cosas, no la evidencia.
 
+**Lo que un span dice de un modelo** usa los nombres de las convenciones
+semánticas GenAI de OpenTelemetry, la v0.1.0 de
+[su propio repositorio](https://github.com/open-telemetry/semantic-conventions-genai).
+Allí están en estabilidad Development: los nombres ya cambiaron antes y pueden
+volver a cambiar. Hay dos clases de span, porque hay dos clases de hecho.
+
+| | Qué span | Qué lleva |
+|---|---|---|
+| **Declarado** — un envelope que un Expertise atestó ([C5](spec/c5-attestation.md)) | El del propio envelope | `gen_ai.provider.name` (el motor que nombró), `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`. Sin nombre de operación: una atestación no dice si el modelo conversaba, transcribía o calculaba embeddings, y el nodo no lo adivina. |
+| **Observado** — una petición que pasó [a través del nodo](#inferencia-a-través-del-nodo) | Un span `gen_ai.client.inference` de tipo `CLIENT`, llamado `chat <modelo>`, hijo del span de la entrega para la que se hizo la petición | `gen_ai.operation.name` (`chat`, `text_completion`, `embeddings`; el rerank no tiene valor en las convenciones y se llama `rerank`), `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.request.stream`, el uso que el nodo leyó del motor, `gen_ai.response.time_to_first_chunk`, `server.address` y `server.port`. Una petición que no terminó lleva `error.type`: el motivo del propio nodo (`deadline`, `chain_cancelled`, `caller_gone`, …), si no el estado que devolvió el motor, y si no `engine_unreachable`. |
+
+En un span observado `gen_ai.provider.name` vale `openai` salvo que
+`--inference-provider` diga otra cosa. Es la API que el nodo habla con el
+motor, que es como las convenciones usan el atributo para todo lo que se
+alcanza por un endpoint compatible con OpenAI; no dice quién sirve el modelo, y
+para eso está `server.address`. Ninguna de las dos clases de span lleva un
+prompt ni una respuesta. Una petición que no nombra entrega no pertenece a
+ninguna sesión, así que no tiene traza de la que formar parte y no recibe span;
+los contadores sí la tienen.
+
+Hasta la 0.4.0 los atributos declarados se escribían como `gen_ai.system` y
+`gen_ai.usage.cached_input_tokens`. Los dos nombres quedaron obsoletos en el
+estándar y ya no se escriben, así que un panel construido sobre ellos necesita
+los nuevos.
+
 ### Lo que costó una inferencia, como lo contó el motor
 
 El presupuesto de contexto del kernel estima tokens a bytes/4, y lo dice. Eso
@@ -2115,7 +2141,9 @@ su propio registro, y a partir de ahí:
   stream el fragmento extra, así que quien no lo pidió no lo recibe. Lo leído
   está en Pulse y en `/metrics` (`aura_inference_*`), por grafo — separado de
   los tokens que los Expertises atestan, porque uno es observado y el otro
-  afirmado.
+  afirmado. Un nodo que exporta trazas manda además un
+  [span de inferencia](#una-sola-traza-del-backend-de-quien-llama-hasta-el-ledger)
+  por petición, colgado de la entrega para la que se hizo.
 
 `messages` y `tools` llegan al motor byte a byte como el Expertise los escribió:
 el nodo edita los campos de primer nivel de una petición sin recodificar el

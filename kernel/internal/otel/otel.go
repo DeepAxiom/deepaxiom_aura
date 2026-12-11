@@ -20,11 +20,24 @@
 //
 // # What is exported about a model
 //
-// Where an envelope carries a C5 attestation, its span gets the GenAI
-// semantic-convention attributes — the model, the engine, and the token usage
-// the engine reported. That is what lets a tracing backend answer "which
-// replies were slow and how many tokens did they evaluate" without this node
-// growing a metrics pipeline of its own.
+// Two things, and they are different kinds of fact.
+//
+// Where an envelope carries a C5 attestation, its span gets GenAI attributes
+// for what the Expertise *declared*: the model, the engine, and the token
+// usage the engine reported to it. The span is still the envelope's, so it
+// has no operation name: an attestation does not say whether the model was
+// chatting, transcribing or embedding, and this package does not guess.
+//
+// Where inference goes through the node, the node saw the request itself, and
+// InferenceSpan is a `gen_ai.client.inference` span with the node as the
+// client: the operation, the model asked for, the usage the node read off the
+// engine, and how long the first chunk took. It hangs off the span of the
+// delivery the request was made for.
+//
+// The names are those of the OpenTelemetry GenAI semantic conventions v0.1.0
+// (github.com/open-telemetry/semantic-conventions-genai), which are at
+// Development stability: they have been renamed before and may be again.
+// SemconvGenAI below is the one place that says which version this follows.
 package otel
 
 import (
@@ -36,6 +49,10 @@ import (
 
 	"aura/kernel/internal/channel"
 )
+
+// SemconvGenAI is the version of the GenAI semantic conventions the gen_ai.*
+// names in this package were taken from.
+const SemconvGenAI = "0.1.0"
 
 // SpanID is the span id of an envelope: stable, so the batch export and the
 // live one agree and a re-export does not duplicate a tree.
@@ -147,6 +164,11 @@ func Span(in SpanInput) map[string]any {
 }
 
 // genAIAttrs maps a C5 attestation to GenAI semantic-convention attributes.
+//
+// `engine` is whatever the Expertise wrote, passed through as the provider
+// name: the convention asks for one of its well-known values where one
+// applies (`ollama`, `openai`, `anthropic`, …) and allows any other string
+// where none does, which is the case for a local engine such as llama.cpp.
 func genAIAttrs(attest json.RawMessage) []map[string]any {
 	if len(attest) == 0 {
 		return nil
@@ -164,7 +186,7 @@ func genAIAttrs(attest json.RawMessage) []map[string]any {
 		return nil
 	}
 	out := []map[string]any{
-		StrAttr("gen_ai.system", a.Engine),
+		StrAttr("gen_ai.provider.name", a.Engine),
 		StrAttr("gen_ai.request.model", a.Model),
 	}
 	if a.Usage != nil {
@@ -174,11 +196,139 @@ func genAIAttrs(attest json.RawMessage) []map[string]any {
 		if v := a.Usage.Output; v != nil && *v >= 0 {
 			out = append(out, IntAttr("gen_ai.usage.output_tokens", *v))
 		}
-		if v := a.Usage.Cached; v != nil && *v >= 0 {
-			out = append(out, IntAttr("gen_ai.usage.cached_input_tokens", *v))
+		// "When available and non-zero", in the convention's words: a zero
+		// here would read as a measured miss on engines that report no cache.
+		if v := a.Usage.Cached; v != nil && *v > 0 {
+			out = append(out, IntAttr("gen_ai.usage.cache_read.input_tokens", *v))
 		}
 	}
 	return out
+}
+
+// Inference is one request this node relayed to its inference engine.
+type Inference struct {
+	Session string
+	// Delivery is the envelope the request was made for: the span's parent.
+	Delivery string
+	// Operation is a gen_ai.operation.name value: chat, text_completion,
+	// embeddings, or the route's own name where the convention has none.
+	Operation string
+	// Provider is a gen_ai.provider.name value.
+	Provider string
+	// Model is the model the request named, or "".
+	Model  string
+	Graph  string
+	Stream bool
+	// Start is when the node sent the request to the engine; End when the
+	// response finished or was cut.
+	Start, End time.Time
+	// FirstChunk is when the first content arrived; zero when none did.
+	FirstChunk time.Time
+	// UsageReported is false when the engine said nothing about tokens, and
+	// then no usage attribute is written: zeros would read as a free request.
+	UsageReported         bool
+	Input, Output, Cached int64
+	// Status is the engine's HTTP status, 0 when it never answered.
+	Status int
+	// Stopped is why the node ended the request early, or "".
+	Stopped string
+	// ServerAddress and ServerPort are the engine's.
+	ServerAddress string
+	ServerPort    int
+}
+
+// inferenceSpanID is stable for one request: a re-export does not duplicate it.
+func inferenceSpanID(in Inference) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("inference:%s:%s:%d", in.Session, in.Delivery, in.Start.UnixNano())))
+	return hex.EncodeToString(sum[:8])
+}
+
+// errorType is the low-cardinality reason an inference did not complete, or
+// "" when it did. The node's own reason comes first: a request it cut for a
+// deadline often also has an engine status, and the status is not why.
+func (in Inference) errorType() string {
+	switch {
+	case in.Stopped != "":
+		return in.Stopped
+	case in.Status == 0:
+		return "engine_unreachable"
+	case in.Status >= 400:
+		return fmt.Sprint(in.Status)
+	}
+	return ""
+}
+
+// InferenceSpan builds the OTLP/JSON `gen_ai.client.inference` span for a
+// request the node relayed. trace is the trace context of the chain the
+// delivery belongs to, or "" for the session's derived trace id; parentKnown
+// is whether the delivery's own span is one the backend will receive.
+func InferenceSpan(in Inference, trace string, parentKnown bool) map[string]any {
+	tid := TraceID(in.Session)
+	if t, _, ok := traceparentIDs(trace); ok {
+		tid = t
+	}
+	name := in.Operation
+	if in.Model != "" {
+		name += " " + in.Model
+	}
+	attrs := []map[string]any{
+		StrAttr("gen_ai.operation.name", in.Operation),
+		StrAttr("gen_ai.provider.name", in.Provider),
+	}
+	if in.Model != "" {
+		attrs = append(attrs, StrAttr("gen_ai.request.model", in.Model))
+	}
+	if in.Stream {
+		// Set if and only if the request is streaming.
+		attrs = append(attrs, BoolAttr("gen_ai.request.stream", true))
+		if !in.FirstChunk.IsZero() && !in.FirstChunk.Before(in.Start) {
+			attrs = append(attrs, DoubleAttr("gen_ai.response.time_to_first_chunk",
+				in.FirstChunk.Sub(in.Start).Seconds()))
+		}
+	}
+	if in.UsageReported {
+		attrs = append(attrs,
+			IntAttr("gen_ai.usage.input_tokens", in.Input),
+			IntAttr("gen_ai.usage.output_tokens", in.Output))
+		if in.Cached > 0 {
+			attrs = append(attrs, IntAttr("gen_ai.usage.cache_read.input_tokens", in.Cached))
+		}
+	}
+	if in.ServerAddress != "" {
+		attrs = append(attrs, StrAttr("server.address", in.ServerAddress))
+		if in.ServerPort > 0 {
+			attrs = append(attrs, IntAttr("server.port", int64(in.ServerPort)))
+		}
+	}
+	attrs = append(attrs, StrAttr("aura.session", in.Session))
+	if in.Graph != "" {
+		attrs = append(attrs, StrAttr("aura.graph", in.Graph))
+	}
+	if in.Delivery != "" {
+		attrs = append(attrs, StrAttr("aura.delivery", in.Delivery))
+	}
+
+	end := in.End
+	if end.Before(in.Start) {
+		end = in.Start
+	}
+	span := map[string]any{
+		"traceId":           tid,
+		"spanId":            inferenceSpanID(in),
+		"name":              name,
+		"kind":              3, // SPAN_KIND_CLIENT: the node is the engine's client
+		"startTimeUnixNano": fmt.Sprint(in.Start.UnixNano()),
+		"endTimeUnixNano":   fmt.Sprint(end.UnixNano()),
+		"attributes":        attrs,
+	}
+	if in.Delivery != "" && parentKnown {
+		span["parentSpanId"] = SpanID(in.Delivery)
+	}
+	if et := in.errorType(); et != "" {
+		span["attributes"] = append(attrs, StrAttr("error.type", et))
+		span["status"] = map[string]any{"code": 2, "message": et}
+	}
+	return span
 }
 
 // Document wraps spans in an OTLP/JSON export request.
@@ -203,6 +353,16 @@ func StrAttr(key, value string) map[string]any {
 // IntAttr is an OTLP integer attribute. OTLP/JSON carries int64 as a string.
 func IntAttr(key string, value int64) map[string]any {
 	return map[string]any{"key": key, "value": map[string]any{"intValue": fmt.Sprint(value)}}
+}
+
+// BoolAttr is an OTLP boolean attribute.
+func BoolAttr(key string, value bool) map[string]any {
+	return map[string]any{"key": key, "value": map[string]any{"boolValue": value}}
+}
+
+// DoubleAttr is an OTLP floating-point attribute.
+func DoubleAttr(key string, value float64) map[string]any {
+	return map[string]any{"key": key, "value": map[string]any{"doubleValue": value}}
 }
 
 // ChainTraces resolves the trace context of every envelope in a session by

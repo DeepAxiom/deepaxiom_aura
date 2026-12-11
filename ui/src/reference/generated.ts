@@ -47,6 +47,10 @@ export const COMMANDS: CommandGroup[] = [
             "purpose": "Export spans to an OTLP/HTTP collector while the node runs. Whole sessions are sampled, never partial trees, and payloads are never exported. Also read from OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_HEADERS."
           },
           {
+            "syntax": "[--inference-url <url>] [--inference-priority vllm|sglang] [--inference-provider <name>]",
+            "purpose": "Put the node in the path of inference: the OpenAI-compatible base URL of an engine it forwards to (also AURA_ENGINE_URL; the engine's key only from AURA_ENGINE_API_KEY). --inference-priority names how that engine spells a priority; --inference-provider is what exported traces call it. See Inference through the node."
+          },
+          {
             "syntax": "[--policy <file>] [--max-sessions 1000]",
             "purpose": "--policy loads an authorization document (deny-by-default for motor.*); --max-sessions caps live sessions, which matters when an ingress route is public."
           },
