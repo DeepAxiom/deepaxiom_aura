@@ -142,7 +142,7 @@ obstacle to anyone finding out whether any of the above is true.
 
 | | Shape of the work |
 |---|---|
-| **Publish the SDKs** | `@deepaxiom/aura` and `aura-sdk` are packaged and unpublished. Hours: npm and PyPI, and a CI job that publishes on tag. |
+| **Publish the SDKs** | `@deepaxiom/aura` and `aura-sdk` are packaged and unpublished. Hours: npm and PyPI, and a CI job that publishes on tag. The kernel has an installer for its release binaries (`scripts/install.sh`, `install.ps1`); an Expertise still gets the SDK from a clone. |
 | **Publish a container image** | Built and exercised on every push; pushed nowhere. Hours. |
 | **A public witness** | Anchoring is the network effect, and running one costs almost nothing. Days: an instance, a URL, a retention policy someone will stand behind. |
 

@@ -4,8 +4,9 @@ name: Release
 # job already proves build on every push, hashes them, generates an SBOM for
 # the kernel module, signs the checksums and the SBOM keylessly with cosign
 # (Sigstore, via this workflow's own GitHub OIDC identity — no private key
-# to generate, store, or ever leak), and publishes everything as a GitHub
-# Release. See SECURITY.md for how to verify a downloaded release.
+# to generate, store, or ever leak), attests the build provenance of every
+# binary, and publishes everything as a GitHub Release. See SECURITY.md for
+# how to verify a downloaded release.
 on:
   push:
     tags: ['v*']
@@ -14,6 +15,19 @@ permissions:
   contents: read
 
 jobs:
+  # A tag is typed by hand and the version is a file. If they disagree, the
+  # binaries would say one thing and their download URL another, and the
+  # installer would fetch a release that is not the one it names.
+  version:
+    name: the tag is the version the source says
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python scripts/check_version.py --tag "$GITHUB_REF_NAME"
+
   build:
     name: binary (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ubuntu-latest
@@ -66,12 +80,9 @@ jobs:
           go-version-file: kernel/go.mod
           cache-dependency-path: kernel/go.sum
 
-      # Pinned, not @latest, for two reasons. A release input that can change
-      # without a commit is a supply-chain input nobody reviewed — and @latest
-      # is now v1.12.0, which requires Go 1.26 while this module pins 1.25.14,
-      # so it would quietly pull a toolchain nobody chose (or fail outright
-      # wherever GOTOOLCHAIN is local). v1.10.0 is the newest that builds with
-      # the Go version this repository declares.
+      # Pinned, not @latest: a release input that can change without a commit
+      # is a supply-chain input nobody reviewed. v1.10.0 is the version every
+      # release so far was made with; moving it is its own change.
       - name: install cyclonedx-gomod
         run: go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.10.0
 
@@ -89,11 +100,12 @@ jobs:
 
   release:
     name: sign and publish
-    needs: [build, sbom]
+    needs: [version, build, sbom]
     runs-on: ubuntu-latest
     permissions:
       contents: write # to create the GitHub Release
-      id-token: write # for cosign's keyless OIDC signing
+      id-token: write # for cosign's keyless OIDC signing, and the attestation's
+      attestations: write # to store the build provenance attestation
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -125,8 +137,41 @@ jobs:
             --output-certificate sbom.json.pem \
             sbom.json
 
+      # Build provenance (SLSA), one attestation covering every binary: which
+      # repository, which workflow, which commit and which run produced the
+      # file with this digest. The signature above says who vouches for the
+      # list of checksums; this says where each binary came from, and it is
+      # checked with `gh attestation verify` and nothing else to download.
+      #
+      # Before the release is published, so that a release whose binaries
+      # cannot be traced to a build does not exist. Pinned to a commit: this
+      # step is handed the workflow's signing identity. That commit is v4.2.2.
+      - name: attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: release/aura-*
+
       - name: publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: release/*
           generate_release_notes: true
+          body: |
+            What changed is in [CHANGELOG.md](https://github.com/DeepAxiom/deepaxiom_aura/blob/${{ github.ref_name }}/CHANGELOG.md).
+
+            Install it, checked against this release's signed checksums:
+
+            ```sh
+            curl -fsSL https://raw.githubusercontent.com/DeepAxiom/deepaxiom_aura/${{ github.ref_name }}/scripts/install.sh | sh
+            aura demo
+            ```
+
+            On Windows: `irm https://raw.githubusercontent.com/DeepAxiom/deepaxiom_aura/${{ github.ref_name }}/scripts/install.ps1 | iex`
+
+            Or download a binary below and verify it yourself — see
+            [SECURITY.md](https://github.com/DeepAxiom/deepaxiom_aura/blob/${{ github.ref_name }}/SECURITY.md#verifying-a-release):
+
+            ```sh
+            gh attestation verify aura-linux-amd64 --repo DeepAxiom/deepaxiom_aura \
+              --signer-workflow DeepAxiom/deepaxiom_aura/.github/workflows/release.yml
+            ```

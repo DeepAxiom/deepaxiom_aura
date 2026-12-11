@@ -10,7 +10,7 @@ antes.
 
 [Verlo correr](#córrelas-tú) · [Inicio rápido](QUICKSTART-ES.md) · [Guía completa](GUIDE-ES.md) · [Roadmap](ROADMAP-ES.md) ·
 [Estado de los hitos](GUIDE-ES.md#estado-de-los-hitos) · [English](README.md) ·
-**v0.4.0 — pre-1.0, pre-producción**
+**v0.5.0 — pre-1.0, pre-producción**
 
 <!-- UI-HERO -->
 <p align="center"><img src="docs/media/under-fire-es.gif" alt="aura demo: un nodo y su standby con 324 sesiones vivas mientras se les hacen seis cosas — sesiones que dejan de leer, un Expertise comprometido, órdenes que llegan tarde, generaciones canceladas, el nodo muerto con SIGKILL, un byte del ledger editado — cada una medida y sobrevivida" width="900"></p>
@@ -67,6 +67,18 @@ toma y que una caída se lleva.
 ## Córrelas tú
 
 ```bash
+# el binario de la release para tu máquina, comprobado contra las sumas firmadas de la release
+curl -fsSL https://raw.githubusercontent.com/DeepAxiom/deepaxiom_aura/main/scripts/install.sh | sh
+aura demo --lang es              # el nodo bajo fuego
+aura demo --versus --lang es     # la comparación
+```
+
+En Windows, `irm https://raw.githubusercontent.com/DeepAxiom/deepaxiom_aura/main/scripts/install.ps1 | iex`. El
+instalador deja un archivo en `~/.local/bin` (avisa si eso no está en tu
+`PATH`), no necesita root, y [es lo bastante corto para leerlo antes](scripts/install.sh).
+O desde el código:
+
+```bash
 git clone https://github.com/DeepAxiom/deepaxiom_aura && cd deepaxiom_aura
 
 # con Docker, y nada más instalado
@@ -88,8 +100,7 @@ Cada una dura menos de un minuto, arranca su propio nodo en sus propios puertos
 y en un directorio temporal, y lo borra al terminar; ninguna toca un nodo que ya
 tengas corriendo. El modelo en las dos es simulado — tokens con un temporizador
 — y la pantalla lo dice: de la inferencia se mide cómo la maneja el nodo, no la
-velocidad de un modelo. Las demos son más nuevas que los binarios de la v0.4.0,
-así que hasta la próxima release se compilan desde el código, como arriba.
+velocidad de un modelo.
 
 ---
 
@@ -551,19 +562,29 @@ después. Esa forma está escrita como
 ## 60 segundos
 
 Hay binarios firmados para Linux, macOS y Windows en amd64 y arm64 en la
-[release v0.4.0](https://github.com/DeepAxiom/deepaxiom_aura/releases/tag/v0.4.0). Verifica antes de correr — la firma
-sobre `SHA256SUMS` demuestra quién construyó el archivo, y solo entonces vale la
-pena comprobar la suma ([cómo](SECURITY.md#verifying-a-release)):
+[release v0.5.0](https://github.com/DeepAxiom/deepaxiom_aura/releases/tag/v0.5.0). El instalador
+baja el de tu máquina y lo comprueba contra las sumas de la release:
 
 ```bash
-curl -LO https://github.com/DeepAxiom/deepaxiom_aura/releases/download/v0.4.0/aura-linux-amd64
-curl -LO https://github.com/DeepAxiom/deepaxiom_aura/releases/download/v0.4.0/SHA256SUMS{,.sig,.pem}
+curl -fsSL https://raw.githubusercontent.com/DeepAxiom/deepaxiom_aura/main/scripts/install.sh | sh
+aura up   # kernel, UI, store de estado, ledger, cliente de witness
+```
+
+Comprueba la firma de esas sumas solo si `cosign` está instalado, y lo dice
+cuando no lo está. Para hacerlo todo a mano — la firma sobre `SHA256SUMS`
+demuestra quién construyó el archivo, y solo entonces vale la pena comprobar la
+suma ([cómo](SECURITY.md#verifying-a-release)):
+
+```bash
+curl -LO https://github.com/DeepAxiom/deepaxiom_aura/releases/download/v0.5.0/aura-linux-amd64
+curl -LO https://github.com/DeepAxiom/deepaxiom_aura/releases/download/v0.5.0/SHA256SUMS{,.sig,.pem}
 cosign verify-blob --certificate-identity-regexp \
   "^https://github.com/DeepAxiom/deepaxiom_aura/.github/workflows/release.yml@.*$" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --signature SHA256SUMS.sig --certificate SHA256SUMS.pem SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
-chmod +x aura-linux-amd64 && ./aura-linux-amd64 up   # kernel, UI, store de estado, ledger, cliente de witness
+gh attestation verify aura-linux-amd64 --repo DeepAxiom/deepaxiom_aura   # dónde se construyó
+chmod +x aura-linux-amd64 && ./aura-linux-amd64 up
 ```
 
 O por el camino largo, desde el código:
@@ -574,8 +595,9 @@ go build -o aura ./cmd/aura     # Go 1.26+, sin CGO, sin servicios externos
 ./aura up
 ```
 
-Un binario, 18,6 MB — la compilación stripped de la página de release y del
-contenedor; un `go build` local sin stripping ronda los 26. Sin cuenta, sin
+Un binario, unos 20 MB — de 19 a 21 entre los seis targets para la compilación
+stripped de la página de release y del contenedor; un `go build` local sin
+stripping ronda los 29. Sin cuenta, sin
 nube, sin Postgres, sin broker, sin clúster. `aura up` es el runtime completo y ningún
 Expertise: los Expertises son procesos aparte que se conectan *a* él, así que un nodo
 recién arrancado es un kernel funcionando con el catálogo vacío y cuatro grafos

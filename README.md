@@ -9,7 +9,7 @@ Nothing acts on the world that the node did not check first.
 
 [See it run](#run-both-yourself) · [Quick start](QUICKSTART.md) · [Full guide](GUIDE.md) · [Roadmap](ROADMAP.md) ·
 [Milestone status](GUIDE.md#milestone-status) · [Versión en español](README-ES.md) ·
-**v0.4.0 — pre-1.0, pre-production**
+**v0.5.0 — pre-1.0, pre-production**
 
 <!-- UI-HERO -->
 <p align="center"><img src="docs/media/under-fire.gif" alt="aura demo: a node and its standby under 324 live sessions while six things are done to them — sessions stop reading, an Expertise is compromised, orders arrive late, generations are cancelled, the node is killed, a byte of the ledger is edited — each one measured and survived" width="900"></p>
@@ -65,6 +65,18 @@ one process an attacker takes over and a crash takes down.
 ## Run both yourself
 
 ```bash
+# the release binary for your machine, checked against the release's signed checksums
+curl -fsSL https://raw.githubusercontent.com/DeepAxiom/deepaxiom_aura/main/scripts/install.sh | sh
+aura demo              # the node under fire
+aura demo --versus     # the comparison
+```
+
+On Windows, `irm https://raw.githubusercontent.com/DeepAxiom/deepaxiom_aura/main/scripts/install.ps1 | iex`. The
+installer puts one file in `~/.local/bin` (it says so if that is not on your
+`PATH`), needs no root, and [is short enough to read first](scripts/install.sh).
+Or from the source:
+
+```bash
 git clone https://github.com/DeepAxiom/deepaxiom_aura && cd deepaxiom_aura
 
 # with Docker, and nothing else installed
@@ -86,8 +98,7 @@ Each takes under a minute, starts its own node on its own ports in a temporary
 directory, and removes it when it ends; neither touches a node you already run.
 The model in both is simulated — tokens on a timer — and the screen says so:
 what is measured about inference is how the node handles it, not how fast a
-model is. The demos are newer than the v0.4.0 binaries, so until the next
-release they are built from source, as above.
+model is.
 
 ---
 
@@ -532,19 +543,29 @@ shape is written up as [a proposal to MCP](spec/proposals/mcp-effect-receipts.md
 ## 60 seconds
 
 Signed binaries for Linux, macOS and Windows on amd64 and arm64 are on the
-[v0.4.0 release](https://github.com/DeepAxiom/deepaxiom_aura/releases/tag/v0.4.0). Verify before you run — the
-signature on `SHA256SUMS` proves who built the file, and only then is the sum
-worth checking ([how](SECURITY.md#verifying-a-release)):
+[v0.5.0 release](https://github.com/DeepAxiom/deepaxiom_aura/releases/tag/v0.5.0). The installer
+fetches the one for your machine and checks it against the release's checksums:
 
 ```bash
-curl -LO https://github.com/DeepAxiom/deepaxiom_aura/releases/download/v0.4.0/aura-linux-amd64
-curl -LO https://github.com/DeepAxiom/deepaxiom_aura/releases/download/v0.4.0/SHA256SUMS{,.sig,.pem}
+curl -fsSL https://raw.githubusercontent.com/DeepAxiom/deepaxiom_aura/main/scripts/install.sh | sh
+aura up   # kernel, UI, state store, ledger, witness client
+```
+
+It checks the signature on those checksums only when `cosign` is installed, and
+says so when it is not. To do all of it by hand — the signature on `SHA256SUMS`
+proves who built the file, and only then is the sum worth checking
+([how](SECURITY.md#verifying-a-release)):
+
+```bash
+curl -LO https://github.com/DeepAxiom/deepaxiom_aura/releases/download/v0.5.0/aura-linux-amd64
+curl -LO https://github.com/DeepAxiom/deepaxiom_aura/releases/download/v0.5.0/SHA256SUMS{,.sig,.pem}
 cosign verify-blob --certificate-identity-regexp \
   "^https://github.com/DeepAxiom/deepaxiom_aura/.github/workflows/release.yml@.*$" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --signature SHA256SUMS.sig --certificate SHA256SUMS.pem SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
-chmod +x aura-linux-amd64 && ./aura-linux-amd64 up   # kernel, UI, state store, ledger, witness client
+gh attestation verify aura-linux-amd64 --repo DeepAxiom/deepaxiom_aura   # where it was built
+chmod +x aura-linux-amd64 && ./aura-linux-amd64 up
 ```
 
 Or the long way, from source:
@@ -555,8 +576,9 @@ go build -o aura ./cmd/aura     # Go 1.26+, no CGO, no external services
 ./aura up
 ```
 
-One binary, 18.6 MB — the stripped build on the release page and in the
-container; an unstripped local `go build` is nearer 26. No account, no cloud,
+One binary, about 20 MB — 19 to 21 across the six targets for the stripped
+build on the release page and in the container; an unstripped local `go build`
+is nearer 29. No account, no cloud,
 no Postgres, no broker, no cluster. `aura up` is the whole runtime and no Expertises: Expertises are
 separate processes that connect *to* it, so a fresh node is a working kernel
 with an empty catalogue and four seeded graphs — `echo`, `chat`, `plan` and

@@ -1,0 +1,164 @@
+# Changelog
+
+What each release of the kernel changed, written for someone deciding whether
+to upgrade. Each entry says what was measured or run and, as plainly, what was
+not.
+
+The five contracts in [`spec/`](spec/) are frozen and change additively only. A
+contract change is named here with the contract's own version. The media
+subsystem has its own version line (`media/VERSION`, tags `media/v*`) and is
+mentioned only where a change touches both.
+
+## [0.5.0]
+
+Binaries, checksums, signature, SBOM and attestations:
+[v0.5.0](https://github.com/DeepAxiom/deepaxiom_aura/releases/tag/v0.5.0).
+
+### Before you upgrade from 0.4.0
+
+- **Trace attributes were renamed.** A span that describes a model now uses the
+  names the OpenTelemetry GenAI conventions use today: `gen_ai.system` became
+  `gen_ai.provider.name`, and `gen_ai.usage.cached_input_tokens` became
+  `gen_ai.usage.cache_read.input_tokens`, written only when the count is above
+  zero. A dashboard or alert that reads the old names stops matching.
+- **The A2A card changed shape.** `/.well-known/agent.json` now serves an A2A
+  1.0 card, the same one as `/.well-known/agent-card.json`. The top-level `url`
+  and `protocolVersion` of the old shape are gone: the endpoint is under
+  `supportedInterfaces`. A node with no Expertise registered answers `404` with
+  the reason, where it used to serve a card with no skills.
+- **Building from source needs Go 1.26.** The release binaries need nothing.
+
+Nothing on the wire was removed. A 0.4.0 Expertise, client or standby speaks to
+a 0.5.0 node without changes.
+
+### Added
+
+- **`aura demo`** — one command, with only the binary. It starts a node and its
+  standby as two real processes, runs a few hundred live sessions through them,
+  and does six things to that system: stalled readers, a compromised Expertise,
+  orders that arrive after their deadline, a mass cancel, `SIGKILL` on the
+  primary, and a sealed record altered on disk. Each one states what had to
+  hold and checks it. `--headless` prints every check and exits non-zero if one
+  fails; CI runs it.
+- **`aura demo --versus`** — the same work and the same four blows, at the same
+  instant, on an ordinary agent and on a node. The agent is not built to lose:
+  the [guide](GUIDE.md) says what is fair about the comparison and what is not.
+- **Deadlines that are inherited.** The kernel keeps an index of what was
+  delivered to whom, under which credential, because of what. Two limits ride
+  on it: `deadline` is about validity — late data is dropped, and a late effect
+  is sealed `expired` without running — and `respond_by` is a response target
+  that drops nothing and records that it was missed. Both are inherited through
+  the kernel's lineage, never from what an Expertise writes on an envelope.
+  Contracts: C2 v1.3 (`respond_ms`, rule 9), C3 v1.8 (`respond_by`), C4 v1.8
+  (outcome `expired`). All additive.
+- **Inference through the node.** `aura up --inference-url <engine>` serves
+  OpenAI-compatible routes (chat, completions, embeddings, rerank, models) on
+  the node's listener; an Expertise opts in with `AURA_INFERENCE_URL=node`. A
+  request names the delivery it serves, so the node knows its graph, priority
+  and deadline, and cuts the generation at the engine when the chain is
+  cancelled, the deadline passes, the session ends, the caller leaves or the
+  node stops. Usage is counted per graph — tokens, cache hits, time to first
+  token, why each request stopped — in Pulse, `/v1/stats` and `/metrics`.
+  The request body is forwarded byte for byte. There is no queue yet.
+- **A span for each inference request**, when `--otlp` is set: operation,
+  provider (`--inference-provider`, default `openai`), model, token usage, time
+  to first chunk, and why it stopped, parented to the delivery that asked for
+  it. What a client sent is not in it.
+- **A signed A2A 1.0 Agent Card.** The card is built from what is registered on
+  the node, lists one interface — the node's stream, under AURA's own channel
+  binding, because the node does not speak an A2A transport — and is signed
+  with the node's Ed25519 identity (JWS over the RFC 8785 canonical form). The
+  public key is at `/.well-known/jwks.json`.
+- **Build provenance for every release binary.** From this release on, each
+  kernel binary has a GitHub artifact attestation naming the repository,
+  workflow, commit and run that built it:
+  `gh attestation verify aura-linux-amd64 --repo DeepAxiom/deepaxiom_aura`.
+  See [Where a binary was built](SECURITY.md#where-a-binary-was-built).
+- **Installers.** `scripts/install.sh` and `scripts/install.ps1` fetch the
+  binary for the machine they run on and check it against the release's
+  `SHA256SUMS`. They check the signature on those checksums only when `cosign`
+  is installed, and say so when it was not checked. No root, one file written.
+- **Python SDK:** `ctx.receipt`, the ledger receipt of the effect a delivery
+  is, so code about to act on the world can refuse what the node did not seal.
+  A handler also sees its deadline and how much of it is left; so does one
+  written with the Node SDK.
+- `bench/inference`: a load bench shaped like a robot's, a simulated engine and
+  a calibrator.
+- `scripts/check_version.py`, run by CI on every change and by the release
+  workflow: under a tag that does not name the version the source states,
+  nothing is published.
+- Issue and pull request templates; package metadata for both SDKs; OCI labels
+  on the container image.
+
+### Changed
+
+- Go 1.26.11 for the kernel and media, `golang.org/x/net` v0.63.0, and
+  `gorilla/websocket` at the commit that fixes GO-2026-6278. See Security.
+- Resuming a session walks its whole log in bounded memory. It used to read
+  the first 1000 events.
+- The documentation no longer says failover takes "tens of milliseconds". That
+  is an idle node: the standby reads the active segment of the event log before
+  it answers, so the time grows with it. The numbers below are what was seen.
+
+### Fixed
+
+- **Registering a graph failed with `500` when the node was writing something
+  else.** A deferred SQLite transaction was promoted from read to write and
+  refused on the spot. The store now takes the write lock when it opens a
+  transaction. A test that made 2816 failing calls in 2 s before the change
+  makes none after it.
+- **An Expertise could receive a delivery before it was told it was
+  registered.** The acknowledgement is now queued in the same critical section
+  that makes the connection resolvable. Under failover with hundreds of live
+  sessions the old ordering lost sessions: in one test with 524 of them, 81 did
+  not come back.
+- **Python SDK: the first frame was taken for the acknowledgement without
+  being read.** It is recognised by what it says, so an SDK from this release
+  loses nothing against a node that still has the ordering above.
+- **A request cut by its deadline was sometimes counted as the caller
+  leaving.** The SDK and the node hold the same deadline, and which one noticed
+  first decided the label. A caller that hangs up after the deadline has passed
+  is counted under the deadline.
+
+### Security
+
+- `govulncheck` reported advisories reachable from the kernel on Go 1.25.14:
+  GO-2026-6859 (`net/http`), GO-2026-6809 (`crypto/x509`), GO-2026-6617
+  (`golang.org/x/net`) and GO-2026-6278 (`gorilla/websocket`, also in media).
+  With the versions above it reports nothing in either module.
+
+### Measured
+
+On one laptop, inside Docker, everything on the same machine, inference against
+a simulated engine on loopback. These compare this release with itself on that
+machine; they are not numbers for a real engine or a real robot.
+
+| | |
+| --- | --- |
+| Steady load in `aura demo`, 324 sessions | 3,000 round trips/s, p50 0.6–1.0 ms |
+| `SIGKILL` to the standby answering | 0.4–0.6 s in five runs, 2.1 s in one |
+| All 324 sessions answering again | 2.2–3.0 s |
+| Going through the node, per inference request | +0.3–0.6 ms |
+| Cancel to engine released | about 19 ms, 10 ms of it the simulated engine's own polling |
+| Recording a delivery in the lineage | 0.3–0.4 µs |
+
+### Not done, and not verified
+
+- Nothing here has run against a real inference engine or on a robot. The
+  machine these were measured on has no GPU.
+- Inference has no queue: how urgent work fares under load still depends on the
+  engine. Nothing stops an Expertise from reaching the engine directly if it
+  can.
+- The spans were checked against a collector written for the test, not against
+  a tracing backend.
+- The Agent Card was verified with the reference Python SDK (`a2a-sdk` 1.4.1),
+  and with no other implementation.
+- The SDKs are still not on npm or PyPI, and there is no published container
+  image.
+
+## Earlier releases
+
+- [v0.4.0](https://github.com/DeepAxiom/deepaxiom_aura/releases/tag/v0.4.0) — 2026-11-11
+- [v0.3.0](https://github.com/DeepAxiom/deepaxiom_aura/releases/tag/v0.3.0)
+
+Their notes are on the release pages; this file starts at 0.5.0.

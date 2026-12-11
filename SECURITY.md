@@ -65,7 +65,7 @@ workflow that built it:
 
 | Artefact | Tag | Workflow | Files |
 |---|---|---|---|
-| `aura` — the kernel | `v0.4.0` | `.github/workflows/release.yml` | `aura-<os>-<arch>`, `sbom.json` |
+| `aura` — the kernel | `v0.5.0` | `.github/workflows/release.yml` | `aura-<os>-<arch>`, `sbom.json` |
 | `aura-media` — the media subsystem | `media/v0.2.0` | `.github/workflows/release-media.yml` | `aura-media-<os>-<arch>`, `media-sbom.json` |
 
 They are separate because their versions mean different things: a codec CVE
@@ -98,3 +98,28 @@ cosign verify-blob \
 A successful `cosign verify-blob` proves the checksums came from this
 repository's own release workflow, not from a fork or a tampered upload —
 verify that *before* trusting `sha256sum -c`, not after.
+
+`scripts/install.sh` and `scripts/install.ps1` do those two steps for the
+binary of the machine they run on. They check the signature only when `cosign`
+is installed, say in so many words when it was not checked, and refuse to
+install without it when `AURA_REQUIRE_SIGNATURE=1`.
+
+### Where a binary was built
+
+From `v0.5.0` on, each kernel binary also has a **build provenance
+attestation** (SLSA, stored as a GitHub artifact attestation): which
+repository, which workflow, which commit and which run produced the file with
+that digest. It answers a different question from the signature above — not
+"who vouches for this list of checksums" but "where was this binary built" —
+and checking it needs the GitHub CLI and nothing else to download:
+
+```sh
+gh attestation verify aura-linux-amd64 \
+  --repo DeepAxiom/deepaxiom_aura \
+  --signer-workflow DeepAxiom/deepaxiom_aura/.github/workflows/release.yml
+```
+
+The attestation is made before the release is published, so a kernel release
+from `v0.5.0` on does not exist without one. Earlier releases have none, and
+neither does `media/v0.2.0`: verify those with cosign, as above. The media line
+gets the same step from its next release.

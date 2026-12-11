@@ -16,13 +16,15 @@ kernel instead of downloading it. No CGO, no Docker, no database, no account.
 
 ## 1 · Get the node and start it
 
-Either download the signed binary for your platform from the
-[v0.4.0 release](https://github.com/DeepAxiom/deepaxiom_aura/releases/tag/v0.4.0) and verify it
-([how](SECURITY.md#verifying-a-release)):
+Either install the signed binary of the
+[v0.5.0 release](https://github.com/DeepAxiom/deepaxiom_aura/releases/tag/v0.5.0) for your platform.
+The installer checks it against the release's checksums, and
+[Verifying a release](SECURITY.md#verifying-a-release) is how to check the rest
+by hand. From the root of a clone, this puts it where the rest of this page
+expects it:
 
 ```bash
-curl -LO https://github.com/DeepAxiom/deepaxiom_aura/releases/download/v0.4.0/aura-linux-amd64
-chmod +x aura-linux-amd64 && mv aura-linux-amd64 kernel/aura
+curl -fsSL https://raw.githubusercontent.com/DeepAxiom/deepaxiom_aura/main/scripts/install.sh | AURA_INSTALL_DIR=kernel sh
 ./kernel/aura up
 ```
 

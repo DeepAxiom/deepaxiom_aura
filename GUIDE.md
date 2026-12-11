@@ -1,6 +1,6 @@
 # AURA — the guide
 
-**Status: v0.4.0 — pre-1.0, pre-production.** · **[Apache-2.0 (spec & SDK) · AGPLv3 or commercial (kernel) — see LICENSE.md](LICENSE.md)** · [Versión en español](GUIDE-ES.md) · [← README](README.md) · [Roadmap](ROADMAP.md)
+**Status: v0.5.0 — pre-1.0, pre-production.** · **[Apache-2.0 (spec & SDK) · AGPLv3 or commercial (kernel) — see LICENSE.md](LICENSE.md)** · [Versión en español](GUIDE-ES.md) · [← README](README.md) · [Roadmap](ROADMAP.md)
 
 AURA is being built as the operating system for autonomous robots: the layer
 between what a machine perceives and what it does. It runs the models that
@@ -368,10 +368,12 @@ not belong in the kernel.
 kernel yourself; Python 3.11+ to run the first-party Expertises; Node 20+ only if
 you want to rebuild the UI. Consumer hardware (8 GB RAM) is enough.
 
-Signed binaries for six targets are on the [v0.4.0 release](https://github.com/DeepAxiom/deepaxiom_aura/releases/tag/v0.4.0)
-— `aura-windows-amd64.exe` here — with `SHA256SUMS`, its cosign signature and an
-SBOM. Verify before you run; [Verifying a release](SECURITY.md#verifying-a-release)
-has the exact commands. Or build it:
+Signed binaries for six targets are on the [v0.5.0 release](https://github.com/DeepAxiom/deepaxiom_aura/releases/tag/v0.5.0)
+— `aura-windows-amd64.exe` here — with `SHA256SUMS`, its cosign signature, an
+SBOM and a build provenance attestation. `scripts/install.ps1` fetches the one
+for this machine and checks it against the checksums (`scripts/install.sh`
+elsewhere); [Verifying a release](SECURITY.md#verifying-a-release) has the exact
+commands to check the rest by hand. Or build it:
 
 ```powershell
 # 1. Build the kernel (the UI ships embedded — no Node needed at runtime)

@@ -124,7 +124,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # to create the GitHub Release
-      id-token: write # for cosign's keyless OIDC signing
+      id-token: write # for cosign's keyless OIDC signing, and the attestation's
+      attestations: write # to store the build provenance attestation
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -157,6 +158,13 @@ jobs:
             --output-signature media-sbom.json.sig \
             --output-certificate media-sbom.json.pem \
             media-sbom.json
+
+      # Build provenance for every binary, as the kernel's release does it and
+      # for the same reasons; see release.yml. That commit is v4.2.2.
+      - name: attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: release/aura-media-*
 
       - name: publish GitHub Release
         uses: softprops/action-gh-release@v2

@@ -144,7 +144,7 @@ obstáculo real para que alguien averigüe si algo de lo anterior es cierto.
 
 | | Forma del trabajo |
 |---|---|
-| **Publicar los SDKs** | `@deepaxiom/aura` y `aura-sdk` están empaquetados y sin publicar. Horas: npm y PyPI, y un job de CI que publique en tag. |
+| **Publicar los SDKs** | `@deepaxiom/aura` y `aura-sdk` están empaquetados y sin publicar. Horas: npm y PyPI, y un job de CI que publique en tag. El kernel tiene un instalador para sus binarios de release (`scripts/install.sh`, `install.ps1`); un Expertise sigue sacando el SDK de un clon. |
 | **Publicar una imagen de contenedor** | Se construye y se ejercita en cada push; no se empuja a ningún lado. Horas. |
 | **Un witness público** | El anclaje es el efecto de red, y operar uno no cuesta casi nada. Días: una instancia, una URL, una política de retención que alguien sostenga. |
 

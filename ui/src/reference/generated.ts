@@ -11,7 +11,7 @@ export interface CommandGroup { section: string; commands: Command[] }
 export interface Contract { id: string; title: string; file: string; status: string; body: string }
 export interface Schema { path: string; id: string; title: string; body: string }
 
-export const SPEC_VERSION = "0.4.0";
+export const SPEC_VERSION = "0.5.0";
 
 /** Every command in the guide's reference, grouped as the guide groups them. */
 export const COMMANDS: CommandGroup[] = [

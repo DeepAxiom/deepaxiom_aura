@@ -635,6 +635,13 @@ jobs:
       - name: the UI reference matches GUIDE.md and spec/
         run: python scripts/gen_ui_reference.py --check
 
+      # gen_ssot.py covers what is generated from spec/VERSION. This covers
+      # what a person types: the status lines, the release links, the version
+      # each installer fetches, the changelog's section. A release is where
+      # those drift, and the tag is too late to find out.
+      - name: everything that states the version agrees
+        run: python scripts/check_version.py
+
   cross-compile:
     name: binary (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ubuntu-latest
