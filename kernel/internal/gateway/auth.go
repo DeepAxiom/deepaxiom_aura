@@ -220,7 +220,7 @@ func isUIAsset(p string, apiRoutes map[string]bool) bool {
 		return true
 	}
 	if strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "/ws/") ||
-		p == "/mcp" || p == "/.well-known/agent.json" ||
+		p == "/mcp" || strings.HasPrefix(p, "/.well-known/") ||
 		strings.HasPrefix(p, "/openenv/") || strings.HasPrefix(p, "/hooks/") {
 		return false
 	}

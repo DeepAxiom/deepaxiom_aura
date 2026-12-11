@@ -2858,10 +2858,47 @@ de este nodo y nunca *actuar* a través de él. Ver
 [Proteger las tools de un agente](#proteger-las-tools-de-un-agente), que es lo
 que eso desbloqueó.
 
-**Tarjeta de descubrimiento A2A** en `/.well-known/agent.json`, construida desde
+**Tarjeta de agente A2A** en `/.well-known/agent-card.json`, construida desde
 el catálogo vivo, para que otros agentes puedan descubrir este nodo y sus
-Expertises. Solo descubrimiento — el protocolo de *mensajes* A2A no está
-implementado, y "soporte A2A" aquí debe leerse como exactamente ese endpoint.
+Expertises. Tiene la forma de A2A 1.0, y va firmada.
+
+```bash
+curl -H "Authorization: Bearer $(cat ~/.aura/node.token)" \
+  http://localhost:9080/.well-known/agent-card.json
+```
+
+Solo descubrimiento: el protocolo de *mensajes* A2A no está implementado, y
+"soporte A2A" aquí debe leerse como exactamente esta tarjeta. De eso, y de decir
+solo lo que es cierto, salen tres cosas:
+
+- **Su única interfaz es la del propio nodo.** Una tarjeta 1.0 tiene que listar
+  al menos una forma de llegar al agente, cada una bajo un protocolo. Los tres
+  que define A2A (`JSONRPC`, `GRPC`, `HTTP+JSON`) dirían que hay un endpoint A2A
+  escuchando, y no lo hay. La tarjeta nombra el stream de clientes del nodo
+  (`/v1/stream`) bajo un identificador que es la URL de
+  [C3](spec/c3-channel.md). Un cliente A2A no encuentra ningún protocolo que
+  hable y se detiene ahí. Las direcciones son aquellas por las que se pidió la
+  tarjeta: un nodo no sabe con qué nombre lo alcanza el mundo.
+- **Un nodo sin nada conectado no tiene tarjeta.** Una tarjeta 1.0 tiene que
+  listar al menos un skill, y los skills son los Expertises conectados. Sin
+  ninguno, la ruta responde `404` y dice por qué.
+- **Está detrás del token, como el catálogo del que sale,** y lo dice a la
+  manera de 1.0: un esquema `Bearer` y el requisito del scope `operator`.
+
+**La firma** es un JWS sobre la tarjeta canonicalizada con JCS (RFC 8785), como
+describe la sección 8.4 de la especificación de A2A, hecha con la identidad
+Ed25519 del nodo — la clave que firma los checkpoints de su ledger. `alg` es
+`EdDSA`, `kid` es la huella RFC 7638 de la clave, y `jku` apunta a
+`/.well-known/jwks.json` en el mismo nodo. Quien ya confía en esa clave, por un
+recibo, un testigo o `aura verify`, puede comprobar la tarjeta contra ella sin
+confiar en la dirección de la que vino; pedida al mismo nodo, la clave solo
+prueba que la tarjeta no cambió por el camino. `scripts/a2a_card_check.py` hace
+que el SDK de referencia de A2A descargue la tarjeta de un nodo real, la
+interprete y la verifique, y CI lo corre.
+
+`/.well-known/agent.json`, donde A2A ponía la tarjeta antes de 1.0, sirve el
+mismo documento. Hasta la 0.4.0 la tarjeta iba sin firmar y llevaba una `url` en
+la raíz, que un cliente podía leer como un endpoint A2A.
 
 **Exportación OpenTelemetry.** El log causal se convierte en trazas OTLP — un
 span por envelope, con `parentSpanId` apuntando al padre causal — de modo que
@@ -3585,7 +3622,8 @@ Un nodo sirve todo en un solo puerto (9080 por defecto).
 | `GET /v1/ledger/receipt/{hash}` | El documento de evidencia portátil de un efecto sellado. |
 | `GET /v1/ledger/attestations/{hash}` | Una atestación de inferencia C5, reverificada contra su dirección de contenido. |
 | `POST /hooks/{name}` | Recibir un webhook: verificado con HMAC, abre su propia sesión. |
-| `GET /.well-known/agent.json` | Tarjeta de descubrimiento A2A. |
+| `GET /.well-known/agent-card.json` | La [tarjeta de agente A2A](#estándares-en-las-fronteras) del nodo, firmada. `404` mientras no haya ningún Expertise conectado. `GET /.well-known/agent.json` es la misma tarjeta en la ruta que A2A usaba antes de 1.0. |
+| `GET /.well-known/jwks.json` | La mitad pública de la identidad del nodo como JSON Web Key Set: la clave que nombra la firma de la tarjeta. |
 | `POST /mcp` | Endpoint MCP Streamable HTTP (JSON-RPC). |
 
 **Kernel — WebSocket**
@@ -3734,7 +3772,7 @@ regresión.
 | Explicabilidad + replay | `aura why` (narrado por LLM), `aura replay` | Verificado a mano |
 | Proyección OpenAPI legacy | `aura connect` → operaciones como Expertises, cuatro salvaguardas | Con tests (`projection` 61%) |
 | Registro federable | `aura publish/add/run`, Ed25519 + trust-on-first-use | Con tests (`signing` 90%, `hub` 81%) |
-| Fronteras estándar | Servidor MCP, tarjeta A2A, exportación OpenTelemetry | MCP con tests (63%); OTel a mano |
+| Fronteras estándar | Servidor MCP, una tarjeta de agente A2A 1.0 firmada, exportación OpenTelemetry con spans de inferencia GenAI | MCP con tests (63%). La tarjeta la descarga, interpreta y verifica el SDK de referencia de A2A en CI; el protocolo de mensajes A2A no está implementado. Los spans tienen tests, y los de inferencia de un nodo real se revisan contra un colector que controla la prueba; no se han enviado a Jaeger ni a Tempo |
 | Federación de nodos | `aura federate`, resolución entre nodos | Con tests (`fed` 87%) |
 | Transporte negociado, LAN/mismo-host (Fase 3) | Una conexión pooled por capability federada en vez de un dial por envelope; cancel por envelope, no por cierre de socket; clasificación de ruta medida (`aura federate` la imprime) | Con tests — reuso de conexión, demux de relays concurrentes, cancel-no-afecta-a-otro, auto-recuperación tras una caída |
 | Ledger de efectos (C4) | Atestación encadenada por hash y firmada de cada efecto; `aura verify`, `GET /v1/ledger[/verify]` | Con tests (`ledger` 89%); detección de manipulación probada por un job de CI con un binario real |

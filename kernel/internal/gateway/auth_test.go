@@ -92,7 +92,9 @@ func TestControlSurfaceRequiresTheToken(t *testing.T) {
 		"/v1/sessions",
 		"/v1/skills/config?id=x",
 		"/mcp",
+		"/.well-known/agent-card.json", // names every effect this node can produce, too
 		"/.well-known/agent.json",
+		"/.well-known/jwks.json", // a public key, and still not a reason to open a path
 		"/ws/skill",
 		"/v1/stream?graph=echo",
 	}

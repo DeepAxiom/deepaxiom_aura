@@ -26,6 +26,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"aura/kernel/internal/a2a"
 	"aura/kernel/internal/approvals"
 	"aura/kernel/internal/broker"
 	"aura/kernel/internal/channel"
@@ -148,7 +149,9 @@ func (g *Gateway) Handler() http.Handler {
 	}
 
 	handle("GET /", g.ui)
-	handle("GET /.well-known/agent.json", g.agentCard)
+	handle("GET "+a2a.CardPath, g.agentCard)
+	handle("GET "+a2a.LegacyCardPath, g.agentCard) // where A2A put it before 1.0
+	handle("GET "+a2a.JWKSPath, g.jwks)
 	handle("GET /openenv/spec", g.openEnvSpec)
 	handle("POST /openenv/reset", g.openEnvReset)
 	handle("POST /openenv/step", g.openEnvStep)
@@ -506,32 +509,58 @@ func (g *Gateway) sessionEvents(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// agentCard serves an A2A discovery card describing this node's skills
-// (discovery only; the A2A message protocol is future work).
+// agentCard serves this node's A2A Agent Card: the Expertise connected to it
+// right now, as an A2A 1.0 card, signed with the node's identity when it has
+// one. Discovery only — package a2a says what the card does and does not claim.
+//
+// The addresses in it are built from the address the card was asked for at: a
+// node does not know what name the world reaches it by. They are inside what
+// is signed, so a card vouches for "this is what the node answered when asked
+// at this address", and not for the address being the node's only one.
 func (g *Gateway) agentCard(w http.ResponseWriter, r *http.Request) {
-	type cardSkill struct {
-		ID          string   `json:"id"`
-		Name        string   `json:"name"`
-		Description string   `json:"description"`
-		Tags        []string `json:"tags"`
-	}
-	var skills []cardSkill
-	for _, m := range g.Reg.Catalog() {
-		skills = append(skills, cardSkill{
+	catalog := g.Reg.Catalog()
+	skills := make([]a2a.Skill, 0, len(catalog))
+	for _, m := range catalog {
+		skills = append(skills, a2a.Skill{
 			ID: m.ID, Name: m.Name, Description: m.Description,
 			Tags: []string{m.Type, m.Capability},
 		})
 	}
-	writeJSON(w, 200, map[string]any{
-		"name":               "aura node " + g.Node.ID,
-		"description":        "AURA distributed cognitive runtime node",
-		"url":                "http://" + r.Host,
-		"version":            spec.Version,
-		"defaultInputModes":  []string{"text/plain", "application/json"},
-		"defaultOutputModes": []string{"text/plain", "application/json"},
-		"capabilities":       map[string]any{"streaming": true},
-		"skills":             skills,
-	})
+	httpScheme, wsScheme := "http", "ws"
+	if r.TLS != nil {
+		httpScheme, wsScheme = "https", "wss"
+	}
+	card, err := a2a.Build(a2a.Node{
+		ID: g.Node.ID, Version: spec.Version,
+		StreamURL:      wsScheme + "://" + r.Host + "/v1/stream",
+		ChannelVersion: channel.ProtocolMajor,
+		Auth:           g.Auth != nil && g.Auth.Token != "",
+	}, skills)
+	if err != nil {
+		// A card must list at least one skill, and a node with nothing
+		// connected has none: there is no card to serve yet.
+		writeJSON(w, 404, map[string]string{"error": err.Error()})
+		return
+	}
+	if g.Node.Keys != nil {
+		card, err = a2a.Sign(card, g.Node.Keys.Private, httpScheme+"://"+r.Host+a2a.JWKSPath)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": "could not sign the agent card: " + err.Error()})
+			return
+		}
+	}
+	writeJSON(w, 200, card)
+}
+
+// jwks publishes the public half of the node's identity as a JSON Web Key
+// Set: the key the card's signature names, and the one that signs the ledger's
+// checkpoints.
+func (g *Gateway) jwks(w http.ResponseWriter, _ *http.Request) {
+	if g.Node.Keys == nil {
+		writeJSON(w, 404, map[string]string{"error": "this node has no signing identity"})
+		return
+	}
+	writeJSON(w, 200, a2a.JWKS(g.Node.Keys.Public))
 }
 
 // Connection liveness. A half-dead TCP connection — the peer's machine

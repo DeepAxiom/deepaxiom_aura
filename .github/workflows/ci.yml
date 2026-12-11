@@ -343,6 +343,16 @@ jobs:
       - name: inference goes through the node, and stops when it should
         run: python scripts/inference_e2e.py ./kernel/aura --port 9398
 
+      # The kernel's tests check the Agent Card against the kernel's own reading
+      # of A2A 1.0, which only proves this repository agrees with itself. Here a
+      # real node's card is fetched, parsed and signature-checked by the A2A
+      # reference SDK. Pinned, like every other input a release depends on:
+      # moving it is a commit somebody reads.
+      - name: the A2A card verifies with the reference SDK
+        run: |
+          pip install 'a2a-sdk[signing]==1.4.1' websockets pyyaml
+          python scripts/a2a_card_check.py ./kernel/aura --port 9388
+
       # `aura demo` is a claim about the whole system at once: a node and its
       # standby under hundreds of live sessions, hit six ways — readers that
       # stall, a compromised Expertise reaching for a credential, orders past
