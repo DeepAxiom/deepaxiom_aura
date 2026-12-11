@@ -1,7 +1,13 @@
 {
   "name": "@deepaxiom/aura",
   "version": "1.0.0",
-  "description": "TypeScript client for the AURA runtime: expose your app's functions as skills, or drive a graph from a frontend.",
+  "description": "TypeScript client for the AURA runtime: expose your app's functions as Expertise, or drive a graph from a frontend.",
+  "homepage": "https://github.com/DeepAxiom/deepaxiom_aura/tree/main/sdk/node#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DeepAxiom/deepaxiom_aura.git",
+    "directory": "sdk/node"
+  },
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -34,7 +40,8 @@
     "aura",
     "deepaxiom",
     "agents",
-    "skills",
+    "robotics",
+    "expertise",
     "websocket"
   ],
   "sideEffects": false

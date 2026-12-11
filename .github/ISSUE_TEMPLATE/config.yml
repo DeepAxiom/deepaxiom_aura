@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A security vulnerability
+    url: https://github.com/DeepAxiom/deepaxiom_aura/security/advisories/new
+    about: Not here. Report it privately; SECURITY.md says what is in scope.

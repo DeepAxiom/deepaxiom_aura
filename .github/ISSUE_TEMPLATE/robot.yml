@@ -1,0 +1,35 @@
+name: A robot, a sensor or a middleware it should reach
+description: Hardware or robot software you want a node to work with, or have tried it with.
+labels: [robot]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        No physical robot has been driven by this code in anything the repository tests.
+        [ROADMAP.md](https://github.com/DeepAxiom/deepaxiom_aura/blob/main/ROADMAP.md) is ordered by what a robot
+        needs first, and reports here are what decide that order.
+  - type: textarea
+    id: machine
+    attributes:
+      label: The machine
+      description: The robot or device, its computer, and what it already runs (ROS 2 distribution and RMW, a vendor SDK, a PLC, something of your own).
+    validations:
+      required: true
+  - type: textarea
+    id: decision
+    attributes:
+      label: What should be decided, and what should be acted on
+      description: Which streams come in, what a model has to decide over them, which commands go out, and which of those must never happen without a check.
+    validations:
+      required: true
+  - type: textarea
+    id: budget
+    attributes:
+      label: How fast
+      description: The time you have from perception to command, if you know it, and how you measured it.
+  - type: textarea
+    id: tried
+    attributes:
+      label: What you tried
+      description: If you connected a node to it, what you ran and what happened.
+      render: shell

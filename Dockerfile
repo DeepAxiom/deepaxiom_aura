@@ -39,6 +39,14 @@ RUN mkdir -p /emptydata
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
+# What a registry and `docker inspect` show about this image. The licence is the
+# kernel's (see LICENSE.md): the image holds the kernel and the UI and nothing
+# from sdk/ or spec/.
+LABEL org.opencontainers.image.title="aura" \
+      org.opencontainers.image.description="AURA, the operating system for autonomous robots: one node with its control plane, state store and effect ledger" \
+      org.opencontainers.image.source="https://github.com/DeepAxiom/deepaxiom_aura" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+
 # Distroless because the attack surface of a node that seals evidence should not
 # include a shell. There is nothing here to exec into, which also means: debug
 # with `aura` subcommands and the logs, not by getting a prompt.

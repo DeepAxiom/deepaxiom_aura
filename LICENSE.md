@@ -28,13 +28,13 @@ different jobs, so they carry different licenses:
 
 | Path | License | SPDX |
 |---|---|---|
-| `spec/` — the C1/C2/C3 contracts, schemas, conformance suite | Apache-2.0 | `Apache-2.0` |
+| `spec/` — the C1–C5 contracts, schemas, conformance suite | Apache-2.0 | `Apache-2.0` |
 | `sdk/` — the Expertise-authoring SDK(s) | Apache-2.0 | `Apache-2.0` |
 | `scripts/` — build/release tooling | Apache-2.0 | `Apache-2.0` |
 | `kernel/` — the `aura` binary (the AURA kernel architecture) | AGPL-3.0-or-later¹ | `AGPL-3.0-or-later` |
 | `ui/` — the control-plane frontend, embedded into the kernel binary | AGPL-3.0-or-later¹ | `AGPL-3.0-or-later` |
 | `media/` — the `aura-media` binary (the media subsystem: transcode, package, frames) | AGPL-3.0-or-later¹ | `AGPL-3.0-or-later` |
-| `expertise/` — first-party Expertises (echo, llm-chat, asr, tts, sentence-chunker, planner, model-manager, memory-context, postgres-cdc) | AGPL-3.0-or-later¹ | `AGPL-3.0-or-later` |
+| `expertise/` — first-party Expertises (echo, llm-chat, asr, tts, sentence-chunker, planner, model-manager, model-fit, memory-context, imaging-read, postgres-cdc) | AGPL-3.0-or-later¹ | `AGPL-3.0-or-later` |
 | Documentation at the repo root (this file, `README.md`, `README-ES.md`, `GUIDE.md`, `GUIDE-ES.md`, `ROADMAP.md`, `ROADMAP-ES.md`, `CONTRIBUTING.md`) | Apache-2.0 | `Apache-2.0` |
 
 ¹ A commercial license is available in place of AGPLv3 for anyone who does not

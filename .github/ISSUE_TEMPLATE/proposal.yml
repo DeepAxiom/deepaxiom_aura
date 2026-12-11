@@ -1,0 +1,30 @@
+name: A change to how it works
+description: A new capability in the kernel or an SDK, or a change to a contract in spec/.
+labels: [proposal]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A new integration almost never needs this: an Expertise is a separate process and
+        needs no change to the core. The contracts in `spec/` are frozen at protocol major 1,
+        so a change to one has to be additive or it is a new major;
+        [CONTRIBUTING.md](https://github.com/DeepAxiom/deepaxiom_aura/blob/main/CONTRIBUTING.md) has the rule.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What cannot be done today
+      description: The concrete case. What you tried with what exists, and where it stopped.
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: The change
+      description: What would be different. For a contract, the field or value and what a node that does not know it does with it.
+    validations:
+      required: true
+  - type: textarea
+    id: cost
+    attributes:
+      label: What it costs
+      description: What gets slower, larger or harder to reason about, and who has to change something because of it.

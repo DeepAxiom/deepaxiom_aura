@@ -1,9 +1,9 @@
 # Contributing to AURA
 
-AURA is the kernel, SDK, and three frozen contracts (`spec/`) that
+AURA is the kernel, the SDKs, and five frozen contracts (`spec/`) that
 everything else in this repo — the Expertises, the control-plane UI — is built
 on top of. This doc covers contributing to *that core*: the Go kernel, the
-Python SDK, and the spec itself.
+SDKs, and the spec itself.
 
 **Want to add a device integration or a new capability instead?** You need
 none of this. Writing an Expertise requires no changes to the core at all: copy
@@ -13,12 +13,13 @@ credentials — or an Expertise wrapping a real external system like
 [Writing an Expertise](GUIDE.md#writing-an-expertise-the-sdk). Most people who want to
 build something on AURA want that, not this guide.
 
-**This is pre-1.0 (v0.1.0).** The project's central bet — a runtime that is
-real-time and persistent rather than run-shaped — is only partly true of the
-code today. See [ROADMAP.md](ROADMAP.md) for what is left, and [Milestone status](GUIDE.md#milestone-status) for what landed and what was
-deferred. Connection liveness, transitive cancellation and QoS enforcement are
-in; session resume is the biggest gap still open, and seven kernel packages
-have no automated tests at all.
+**This is pre-1.0.** The version is in [`spec/VERSION`](spec/VERSION) and
+what each release changed is in [CHANGELOG.md](CHANGELOG.md). AURA is being
+built to be the operating system for autonomous robots, and no physical robot
+has been driven by this code yet: [ROADMAP.md](ROADMAP.md) is the distance
+between those two sentences, ordered by what a robot needs first, and
+[Milestone status](GUIDE.md#milestone-status) is what landed and what was
+deferred. The roadmap is also the best place to look for something to work on.
 
 **Found a security issue?** Don't open a public issue for it — see
 [`SECURITY.md`](SECURITY.md) for how to report it privately.
@@ -31,9 +32,9 @@ have no automated tests at all.
 | `media/` | Go | AGPLv3 or commercial | `aura-media`: the media subsystem — queue, ffmpeg pipeline, HLS packaging, object store. Its own module and its own version line, and it runs beside a node rather than inside one |
 | `sdk/python/` | Python | Apache-2.0 | The `aura` package every Expertise imports |
 | `sdk/node/` | TypeScript | Apache-2.0 | `@deepaxiom/aura` — types are generated from `spec/schemas`, never hand-edited |
-| `spec/` | Markdown + JSON Schema | Apache-2.0 | C1 (manifest), C2 (graph IR), C3 (channel protocol) |
+| `spec/` | Markdown + JSON Schema | Apache-2.0 | C1 (manifest), C2 (graph IR), C3 (channel protocol), C4 (effect ledger and policy), C5 (inference attestation) |
 | `ui/` | TypeScript/React | AGPLv3 or commercial | Control-plane frontend |
-| `expertise/` | Python | AGPLv3 or commercial | First-party Expertises (echo, llm-chat, asr, tts, sentence-chunker, planner, model-manager, memory-context, postgres-cdc) |
+| `expertise/` | Python | AGPLv3 or commercial | First-party Expertises (echo, llm-chat, asr, tts, sentence-chunker, planner, model-manager, model-fit, memory-context, imaging-read, postgres-cdc) |
 
 See [`LICENSE.md`](LICENSE.md) for the exact, authoritative map before
 opening a PR — what license your change falls under depends on which
@@ -41,10 +42,11 @@ directory it's in.
 
 ## The spec is frozen — read this before touching `spec/`
 
-`spec/c1-manifest.md`, `c2-graph-ir.md`, and `c3-channel.md` are each
-marked **FROZEN** at protocol major 1 — C1 at v1.2, C2 at v1.1, C3 at v1.3.
-The version line at the top of each file is authoritative; if this paragraph
-and that line disagree, that line is right. Frozen is not a suggestion:
+The five contracts — `spec/c1-manifest.md`, `c2-graph-ir.md`,
+`c3-channel.md`, `c4-ledger.md` and `c5-attestation.md` — are each marked
+**FROZEN** at protocol major 1. The version line at the top of each file is
+authoritative, which is why no minor version is repeated here. Frozen is not a
+suggestion:
 
 - Changes within the current major must be **additive only** — new
   optional fields, new enum values, never removing or repurposing an
@@ -72,9 +74,20 @@ python spec/conformance/runner.py
 # documentation links (the docs once described a deleted directory)
 python scripts/check_links.py
 
-# SDK / skills
+# Python SDK
+cd sdk\python; python -m unittest discover -p "test_*.py"
+
+# a first-party Expertise, against a running node
 $env:PYTHONPATH = "sdk\python\src"
-cd skills\llm-chat; pip install -r requirements.txt; python main.py
+cd expertise\llm-chat; pip install -r requirements.txt; python main.py
+
+# generated constants and the UI reference (run after touching spec/ or the
+# command tables in GUIDE.md)
+python scripts/gen_ssot.py
+python scripts/gen_ui_reference.py
+
+# every place the version is written agrees with spec/VERSION
+python scripts/check_version.py
 
 # control-plane UI
 cd ui
