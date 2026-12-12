@@ -9,6 +9,69 @@ contract change is named here with the contract's own version. The media
 subsystem has its own version line (`media/VERSION`, tags `media/v*`) and is
 mentioned only where a change touches both.
 
+## [Unreleased]
+
+On `main`, in no tagged release yet.
+
+### Before you upgrade
+
+- **A `2026-07-28` client that hangs up cancels its call.** On that revision of
+  MCP, closing the connection is how a call is cancelled, and the node now
+  treats it as that: the chain is cancelled and whatever is working on it is
+  asked to stop. A client on an older revision is unaffected.
+- **`aura guard` asks a server one question before the handshake.** A server
+  that answers `server/discover` is spoken to in MCP 2026-07-28. One that does
+  not gets `initialize` as before. What an older server sees that it did not
+  see before is one request it does not know, ahead of its handshake; a stdio
+  server that exits on that, or says nothing for five seconds, is started again
+  and given the handshake first.
+
+### Added
+
+- **Both generations of MCP, on both borders.** MCP 2026-07-28 has no handshake
+  and no session: every request names its revision and its caller, in the body
+  and again in HTTP headers. The node's `/mcp` serves a client that speaks it —
+  `server/discover`, results marked `resultType`, a request whose headers and
+  body disagree refused with the revision's own error — and still serves a
+  client that opens with `initialize`, in 2025-11-25, 2025-06-18 or 2025-03-26,
+  on the same endpoint. `aura guard` does the same in the other direction: it
+  asks each server which it has, speaks 2026-07-28 to one that answers, mirrors
+  arguments marked `x-mcp-header` into headers, and hands the rest their
+  handshake and session. Its log says which a server turned out to be.
+- **Cancelling reaches the server behind a tool.** A cancelled chain now ends
+  the upstream call `aura guard` made for it: by closing the connection, by
+  `notifications/cancelled`, or both, as that server's transport and revision
+  use. Before, the kernel dropped the abandoned answer and the server kept
+  working.
+- **A check against the official SDK.** `scripts/mcp_interop_check.py` puts
+  servers and a client built on the official Go SDK on both sides of a real
+  node, and CI runs it.
+
+### Changed
+
+- `/mcp` refuses a request whose `Origin` the node does not allow, with `403`.
+  A request with no `Origin` — anything that is not a browser — is unaffected.
+- `/mcp` answers malformed JSON with `400`, and a method other than `POST` with
+  an `Allow` header beside its `405`.
+- `tools/list` is in the same order every time.
+- The coverage table in the guide was re-measured in one run; most of its
+  figures had drifted.
+
+### Not done, and not verified
+
+- A gate still holds an MCP request open until a person answers. It is not
+  returned as an `input_required` result, and a tool behind `aura guard` that
+  returns one — an elicitation, a sampling request — fails with an error that
+  says so.
+- `aura guard` does not run an OAuth flow. A server that wants one is logged as
+  unreachable; a static token in the config's `headers` works.
+- A legacy client's `notifications/cancelled` is accepted and ignored.
+- The other side of every check is the official Go SDK, v1.9.1. No other
+  implementation, and no hosted MCP server, has been tried.
+- A server built on that SDK stops a tool when its client hangs up only if it
+  opted in (`PropagateRequestCancellation`). Against one that did not, the node
+  hangs up and the tool runs on.
+
 ## [0.5.0]
 
 Binaries, checksums, signature, SBOM and attestations:

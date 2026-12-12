@@ -353,6 +353,19 @@ jobs:
           pip install 'a2a-sdk[signing]==1.4.1' websockets pyyaml
           python scripts/a2a_card_check.py ./kernel/aura --port 9388
 
+      # The same argument, for MCP. The kernel's tests run its MCP client and
+      # its MCP server against fakes written from the kernel's own reading of
+      # the specification. Here both ends are the official Go SDK instead: its
+      # servers — one that speaks only 2026-07-28, one that speaks only the
+      # handshake revisions, one that keeps both, over HTTP and over stdio —
+      # stand behind `aura guard`, and its client calls them through a real
+      # node at 2026-07-28 and at each older revision. The SDK is pinned in
+      # scripts/mcp_interop/go.mod, and kept out of the kernel's own.
+      - name: both MCP borders hold against the official SDK
+        run: |
+          ( cd scripts/mcp_interop && go vet ./... && go build -o mcp_interop . )
+          python scripts/mcp_interop_check.py ./kernel/aura ./scripts/mcp_interop/mcp_interop --port 9389
+
       # `aura demo` is a claim about the whole system at once: a node and its
       # standby under hundreds of live sessions, hit six ways — readers that
       # stall, a compromised Expertise reaching for a credential, orders past

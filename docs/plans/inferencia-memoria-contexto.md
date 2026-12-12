@@ -905,7 +905,7 @@ primeras filas tocan este plan; el resto son candidatos de roadmap.
 | `quic-go` v0.65 (el repo usa v0.61) | MIT | Varios datagramas por paquete, y datagramas que ya no dejan sin turno a los ACK: mejora directa para la clase `realtime`. | Adoptar |
 | `sigstore/model-transparency` | Apache-2.0 | Verificar la firma de un modelo antes de cargarlo. Solo Python, poca actividad. | Vigilar |
 | Gemma 4 E2B, Qwen3.5 0.8B | Apache-2.0 | Modelos por defecto para el borde. | Evaluar en fase 3 |
-| MCP `2026-07-28` | — | Reescritura sin estado; el repo implementa `2025-06-18`. `input_required` es la forma en el cable de una aprobación pendiente. | Deuda fuera de este plan |
+| MCP `2026-07-28` | — | Reescritura sin estado. El repo ya la habla en sus dos fronteras, junto a las revisiones con handshake. `input_required` es la forma en el cable de una aprobación pendiente, y eso sigue sin hacerse. | Hecho fuera de este plan, salvo `input_required` |
 | `sherpa-onnx` | Apache-2.0 | Voz en el borde con bindings de Go y arm64. | Candidato |
 | Zenoh 1.10 + `rmw_zenoh` | Apache-2.0 (elegir) | El puente a ROS 2, como proceso aislado. | Candidato |
 | MCAP + Rerun | MIT / Apache-2.0 | Exportar el registro causal y los sensores. | Candidato |

@@ -2,10 +2,28 @@
 //
 // Standard projection pattern: it ships in the binary for convenience but
 // talks to the kernel exclusively as a CLIENT (HTTP + WS on the public
-// API), gaining no kernel privileges. Transport: MCP Streamable HTTP with
-// single JSON responses (no SSE), served at POST /mcp on the kernel port.
+// API), gaining no kernel privileges. Transport: MCP Streamable HTTP, served
+// at POST /mcp on the kernel port. A tools/call from a client that accepts an
+// event stream is answered as one.
 //
 //	claude mcp add --transport http aura http://localhost:9080/mcp
+//
+// # Two eras on one endpoint
+//
+// MCP changed shape in the 2026-07-28 revision: no `initialize`, no session,
+// and every request says in its own `_meta` which version it speaks (see
+// internal/mcpwire). Clients of both kinds exist, so this server answers
+// whichever way a client opens, and it can do so with no bookkeeping because
+// it never kept any: it has no sessions in either era. What a request is
+// allowed to do was always decided by the node's token and policy, per
+// request, and not by anything remembered from an earlier one.
+//
+//   - A request whose `_meta` carries a protocol version is modern: its
+//     headers are checked against its body, an unsupported version is refused
+//     with the list of supported ones, and its result says `resultType`.
+//   - An `initialize` is legacy: it is answered with the revision the client
+//     asked for when this server has it, and the newest legacy one otherwise.
+//     What follows on that client's connection is served as it always was.
 package mcpsrv
 
 import (
@@ -16,6 +34,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,9 +45,30 @@ import (
 	"aura/kernel/internal/approvals"
 	"aura/kernel/internal/channel"
 	"aura/kernel/internal/ledger"
+	"aura/kernel/internal/mcpwire"
 )
 
-const protocolVersion = "2025-06-18"
+// legacyVersions are the handshake revisions an `initialize` can settle on,
+// newest first. 2024-11-05 is not among them: its HTTP transport was a
+// different one (an SSE endpoint and a separate POST endpoint), which this
+// server has never hosted.
+var legacyVersions = []string{mcpwire.V20251125, mcpwire.V20250618, mcpwire.V20250326}
+
+// SupportedVersions is every revision this server answers, newest first. It is
+// what `server/discover` reports and what a refused version is told to pick
+// from.
+func SupportedVersions() []string {
+	return append(append([]string{}, mcpwire.Modern...), legacyVersions...)
+}
+
+func isLegacy(v string) bool {
+	for _, l := range legacyVersions {
+		if l == v {
+			return true
+		}
+	}
+	return false
+}
 
 type Server struct {
 	BaseURL string // http://localhost:<port>
@@ -51,6 +92,27 @@ type Server struct {
 	// gate needs it to sign the same statement the executor will verify.
 	NodeID string
 	Log    *slog.Logger
+	// CheckOrigin decides whether a request that carries an Origin header may
+	// proceed; the node wires its own allowlist here, the same one that guards
+	// the WebSocket upgrade. Nil means same-origin only. A request with no
+	// Origin is not a browser and is never refused on this ground.
+	//
+	// This is the DNS-rebinding guard MCP requires of an HTTP server, and it is
+	// the second lock, not the first: a page that rebinds its way to this port
+	// still has no node token to present.
+	CheckOrigin func(*http.Request) bool
+}
+
+func (s *Server) originAllowed(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	if s.CheckOrigin != nil {
+		return s.CheckOrigin(r)
+	}
+	u, err := url.Parse(origin)
+	return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
 }
 
 // awaitApproval parks a gate for a human and blocks until it is answered.
@@ -160,16 +222,130 @@ type rpcRequest struct {
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+	// status is the HTTP status the error travels under when it is not 200.
+	// The modern revision gives several refusals a status of their own, so
+	// that something in front of the server can act on them without reading
+	// the body.
+	status int
+}
+
+// requestMeta is the part of `params._meta` this server reads.
+type requestMeta struct {
+	Version       *string         `json:"io.modelcontextprotocol/protocolVersion"`
+	Capabilities  json.RawMessage `json:"io.modelcontextprotocol/clientCapabilities"`
+	ProgressToken json.RawMessage `json:"progressToken"`
+}
+
+func metaOf(params json.RawMessage) requestMeta {
+	var p struct {
+		Meta requestMeta `json:"_meta"`
+	}
+	_ = json.Unmarshal(params, &p)
+	return p.Meta
+}
+
+// isModern decides which era a request belongs to, from how it opens.
+//
+// A version in `_meta` is the modern form and settles it. So does a version
+// header naming anything that is not one of the legacy revisions served here:
+// that is either a modern client that left its `_meta` out, or one speaking a
+// revision this server does not have, and both deserve the modern refusal —
+// the one that says what is supported — rather than being served as if they
+// had shaken hands. An `initialize` is the handshake itself and is always
+// legacy.
+func isModern(r *http.Request, req rpcRequest, meta requestMeta) bool {
+	if req.Method == mcpwire.MethodInitialize {
+		return false
+	}
+	if meta.Version != nil {
+		return true
+	}
+	h := r.Header.Get(mcpwire.HeaderProtocolVersion)
+	return h != "" && !isLegacy(h)
+}
+
+// validateModern checks a modern request against its own headers.
+//
+// The headers repeat what the body says so that a proxy can route on them, and
+// that is only safe if nothing downstream ever acts on a body that disagrees:
+// otherwise a request could show one tool to the gateway that admits it and
+// call another on the server behind it.
+func validateModern(r *http.Request, req rpcRequest, meta requestMeta) *rpcError {
+	mismatch := func(format string, a ...any) *rpcError {
+		return &rpcError{Code: mcpwire.CodeHeaderMismatch,
+			Message: "Header mismatch: " + fmt.Sprintf(format, a...), status: http.StatusBadRequest}
+	}
+	header := r.Header.Get(mcpwire.HeaderProtocolVersion)
+	if header == "" {
+		return mismatch("the %s header is required", mcpwire.HeaderProtocolVersion)
+	}
+	requested := header
+	if meta.Version != nil {
+		requested = *meta.Version
+		if header != requested {
+			return mismatch("%s header value %q does not match body value %q",
+				mcpwire.HeaderProtocolVersion, header, requested)
+		}
+	}
+	if !mcpwire.IsModern(requested) {
+		msg := "Unsupported protocol version"
+		if isLegacy(requested) {
+			msg += ": " + requested + " is served through the initialize handshake"
+		}
+		return &rpcError{Code: mcpwire.CodeUnsupportedProtocolVersion, Message: msg,
+			Data:   map[string]any{"supported": SupportedVersions(), "requested": requested},
+			status: http.StatusBadRequest}
+	}
+	if meta.Version == nil {
+		return &rpcError{Code: mcpwire.CodeInvalidParams, status: http.StatusBadRequest,
+			Message: "params._meta is missing " + mcpwire.MetaProtocolVersion}
+	}
+	if len(meta.Capabilities) == 0 || string(meta.Capabilities) == "null" {
+		return &rpcError{Code: mcpwire.CodeInvalidParams, status: http.StatusBadRequest,
+			Message: "params._meta is missing " + mcpwire.MetaClientCapabilities}
+	}
+	if got := r.Header.Get(mcpwire.HeaderMethod); got == "" {
+		return mismatch("the %s header is required", mcpwire.HeaderMethod)
+	} else if got != req.Method {
+		return mismatch("%s header value %q does not match body value %q",
+			mcpwire.HeaderMethod, got, req.Method)
+	}
+	if req.Method == mcpwire.MethodToolsCall {
+		var p struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		raw := r.Header.Get(mcpwire.HeaderName)
+		if raw == "" {
+			return mismatch("the %s header is required for %s", mcpwire.HeaderName, req.Method)
+		}
+		got, ok := mcpwire.DecodeHeaderValue(raw)
+		if !ok {
+			return mismatch("the %s header is not a valid header value", mcpwire.HeaderName)
+		}
+		if got != p.Name {
+			return mismatch("%s header value %q does not match body value %q",
+				mcpwire.HeaderName, got, p.Name)
+		}
+	}
+	return nil
 }
 
 func (s *Server) Handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.originAllowed(r) {
+			s.respond(w, nil, nil, &rpcError{Code: mcpwire.CodeInvalidRequest,
+				Message: "origin not allowed", status: http.StatusForbidden})
+			return
+		}
 		if r.Method != http.MethodPost {
 			// GET opens a stream for *server-initiated* messages, which this
 			// server has none of: every message it sends answers something the
-			// client asked. Streamable HTTP permits 405 for exactly that case.
-			// Tool output still streams — over the POST that requested it, just
-			// below.
+			// client asked. The legacy revisions permit 405 for exactly that
+			// case and the modern one requires it. Tool output still streams —
+			// over the POST that requested it, just below.
+			w.Header().Set("Allow", http.MethodPost)
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
@@ -180,12 +356,22 @@ func (s *Server) Handler() http.HandlerFunc {
 		}
 		var req rpcRequest
 		if err := json.Unmarshal(body, &req); err != nil {
-			s.reply(w, nil, nil, &rpcError{-32700, "parse error"})
+			s.respond(w, nil, nil, &rpcError{Code: mcpwire.CodeParseError,
+				Message: "parse error", status: http.StatusBadRequest})
 			return
 		}
 		// Notifications carry no id and expect no body.
 		if req.ID == nil {
 			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		meta := metaOf(req.Params)
+		if isModern(r, req, meta) {
+			if e := validateModern(r, req, meta); e != nil {
+				s.respond(w, req.ID, nil, e)
+				return
+			}
+			s.serveModern(w, r, req)
 			return
 		}
 		// A tools/call from a client that accepts an event stream is answered
@@ -195,13 +381,76 @@ func (s *Server) Handler() http.HandlerFunc {
 		// argument of the kernel is that the connection is the unit of work and
 		// output streams rather than batching. Serving its own tools over
 		// request/response made the border contradict the thesis behind it.
-		if req.Method == "tools/call" && acceptsSSE(r) {
-			s.streamCall(w, r, req)
+		if req.Method == mcpwire.MethodToolsCall && acceptsSSE(r) {
+			s.streamCall(w, r, req, nil)
 			return
 		}
-		result, rpcErr := s.dispatch(req)
-		s.reply(w, req.ID, result, rpcErr)
+		result, rpcErr := s.dispatch(r.Context(), req, false)
+		s.respond(w, req.ID, result, rpcErr)
 	}
+}
+
+// serveModern answers one request of the 2026-07-28 revision. It has already
+// been checked against its headers.
+func (s *Server) serveModern(w http.ResponseWriter, r *http.Request, req rpcRequest) {
+	switch req.Method {
+	case mcpwire.MethodDiscover:
+		// What this binary speaks does not depend on who asks, so anyone may
+		// keep it; five minutes is how long a client goes on believing it after
+		// the binary underneath has been replaced.
+		s.respond(w, req.ID, s.complete(map[string]any{
+			"supportedVersions": SupportedVersions(),
+			"capabilities":      map[string]any{"tools": map[string]any{}},
+			"instructions": "Each tool is an Expertise connected to this AURA node. " +
+				"A tool that acts on the world waits for a human's approval, and its " +
+				"result carries a receipt for what it did.",
+			"ttlMs":      300_000,
+			"cacheScope": mcpwire.CacheScopePublic,
+		}), nil)
+	case mcpwire.MethodToolsList:
+		tools, err := s.listTools()
+		if err != nil {
+			s.respond(w, req.ID, nil, &rpcError{Code: mcpwire.CodeInternalError, Message: err.Error()})
+			return
+		}
+		// The catalogue is whatever is connected to the node right now, it
+		// changes when an Expertise comes or goes, and this server announces
+		// neither: a zero lifetime is the true one. It is private because it
+		// is read with the caller's token.
+		s.respond(w, req.ID, s.complete(map[string]any{
+			"tools": tools, "ttlMs": 0, "cacheScope": mcpwire.CacheScopePrivate,
+		}), nil)
+	case mcpwire.MethodToolsCall:
+		if acceptsSSE(r) {
+			s.streamCall(w, r, req, s.complete)
+			return
+		}
+		result, rpcErr := s.dispatch(r.Context(), req, true)
+		if m, ok := result.(map[string]any); ok {
+			result = s.complete(m)
+		}
+		s.respond(w, req.ID, result, rpcErr)
+	default:
+		// `ping` and `initialize` end up here too: neither exists in this
+		// revision. The 404 is the status the revision asks for, and the
+		// JSON-RPC body is what tells it apart from a 404 for a wrong path.
+		s.respond(w, req.ID, nil, &rpcError{Code: mcpwire.CodeMethodNotFound,
+			Message: "method not found: " + req.Method, status: http.StatusNotFound})
+	}
+}
+
+// complete marks a result the way the modern revision requires: it says the
+// request is finished, and who answered, since there was no handshake in which
+// the server could have introduced itself.
+func (s *Server) complete(result map[string]any) map[string]any {
+	result["resultType"] = mcpwire.ResultComplete
+	meta, _ := result["_meta"].(map[string]any)
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta[mcpwire.MetaServerInfo] = map[string]any{"name": "aura", "version": s.Version}
+	result["_meta"] = meta
+	return result
 }
 
 func acceptsSSE(r *http.Request) bool {
@@ -216,11 +465,19 @@ func acceptsSSE(r *http.Request) bool {
 // client never issued is one it is entitled to discard. The final JSON-RPC
 // response closes the stream either way, so a client that asked for SSE without
 // a token still gets a correct, if unstreamed, answer.
-func (s *Server) streamCall(w http.ResponseWriter, r *http.Request, req rpcRequest) {
+//
+// finish, when given, is applied to the result before it is sent: the modern
+// revision's marks on a result. Nil leaves it as the legacy revisions had it.
+func (s *Server) streamCall(w http.ResponseWriter, r *http.Request, req rpcRequest,
+	finish func(map[string]any) map[string]any) {
+
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		result, rpcErr := s.dispatch(req)
-		s.reply(w, req.ID, result, rpcErr)
+		result, rpcErr := s.dispatch(r.Context(), req, finish != nil)
+		if m, isMap := result.(map[string]any); isMap && finish != nil {
+			result = finish(m)
+		}
+		s.respond(w, req.ID, result, rpcErr)
 		return
 	}
 	var params struct {
@@ -231,13 +488,16 @@ func (s *Server) streamCall(w http.ResponseWriter, r *http.Request, req rpcReque
 		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(req.Params, &params); err != nil {
-		s.reply(w, req.ID, nil, &rpcError{-32602, "invalid params"})
+		s.respond(w, req.ID, nil, &rpcError{Code: -32602, Message: "invalid params"})
 		return
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	// A reverse proxy that buffers a response holds every token back until the
+	// call is over, which is the one thing this path exists to avoid.
+	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
@@ -272,42 +532,69 @@ func (s *Server) streamCall(w http.ResponseWriter, r *http.Request, req rpcReque
 		})
 	}
 
-	// The request context ends the wait if the agent hangs up mid-call.
-	result, rpcErr := s.callToolStreaming(r.Context(), params.Name, params.Arguments, emit)
+	// The request context ends the wait if the agent hangs up mid-call, and in
+	// the modern revision — the one that passes a finisher — it ends the work.
+	result, rpcErr := s.callToolStreaming(r.Context(), params.Name, params.Arguments, emit, finish != nil)
 	resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
 	if rpcErr != nil {
 		resp["error"] = rpcErr
 	} else {
+		if m, isMap := result.(map[string]any); isMap && finish != nil {
+			result = finish(m)
+		}
 		resp["result"] = result
 	}
 	event(resp)
 }
 
-func (s *Server) reply(w http.ResponseWriter, id json.RawMessage, result any, e *rpcError) {
+// respond writes one JSON-RPC response. An error that names an HTTP status
+// travels under it; everything else is a 200, which is what JSON-RPC over HTTP
+// has always meant by "the transport worked".
+func (s *Server) respond(w http.ResponseWriter, id json.RawMessage, result any, e *rpcError) {
 	w.Header().Set("Content-Type", "application/json")
-	resp := map[string]any{"jsonrpc": "2.0", "id": id}
+	resp := map[string]any{"jsonrpc": "2.0"}
+	if id != nil {
+		resp["id"] = id
+	}
 	if e != nil {
 		resp["error"] = e
+		if e.status != 0 {
+			w.WriteHeader(e.status)
+		}
 	} else {
 		resp["result"] = result
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func (s *Server) dispatch(req rpcRequest) (any, *rpcError) {
+// dispatch answers a request of the legacy revisions, and the two methods the
+// modern one shares with them. modern says which of the two is asking, because
+// they disagree about what a dropped connection means.
+func (s *Server) dispatch(ctx context.Context, req rpcRequest, modern bool) (any, *rpcError) {
 	switch req.Method {
-	case "initialize":
+	case mcpwire.MethodInitialize:
+		// The handshake's rule: the version the client asked for if this
+		// server has it, and otherwise the newest one it does have, for the
+		// client to accept or walk away from.
+		var p struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		version := mcpwire.LatestLegacy
+		if isLegacy(p.ProtocolVersion) {
+			version = p.ProtocolVersion
+		}
 		return map[string]any{
-			"protocolVersion": protocolVersion,
+			"protocolVersion": version,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "aura", "version": s.Version},
 		}, nil
-	case "ping":
+	case mcpwire.MethodPing:
 		return map[string]any{}, nil
 	case "tools/list":
 		tools, err := s.listTools()
 		if err != nil {
-			return nil, &rpcError{-32603, err.Error()}
+			return nil, &rpcError{Code: -32603, Message: err.Error()}
 		}
 		return map[string]any{"tools": tools}, nil
 	case "tools/call":
@@ -316,11 +603,19 @@ func (s *Server) dispatch(req rpcRequest) (any, *rpcError) {
 			Arguments map[string]any `json:"arguments"`
 		}
 		if err := json.Unmarshal(req.Params, &params); err != nil {
-			return nil, &rpcError{-32602, "invalid params"}
+			return nil, &rpcError{Code: -32602, Message: "invalid params"}
 		}
-		return s.callTool(params.Name, params.Arguments)
+		// In the modern revision closing the connection is how a call is
+		// cancelled, so the request's own context goes with it. The legacy
+		// revisions say the opposite — a connection may drop for any reason,
+		// and a drop is not a cancellation — so there the call runs to its end
+		// as it always has, whether or not anyone is still listening.
+		if !modern {
+			ctx = context.WithoutCancel(ctx)
+		}
+		return s.callToolStreaming(ctx, params.Name, params.Arguments, nil, modern)
 	default:
-		return nil, &rpcError{-32601, "method not found: " + req.Method}
+		return nil, &rpcError{Code: -32601, Message: "method not found: " + req.Method}
 	}
 }
 
@@ -404,6 +699,12 @@ func (s *Server) listTools() ([]map[string]any, error) {
 			"inputSchema": inputSchema(sk.Ports.Ingress[0].Schema),
 		})
 	}
+	// The same catalogue in the same order every time: a client that caches the
+	// list, or a model whose prompt cache is keyed on it, should not see a
+	// change where there was none.
+	sort.SliceStable(tools, func(i, j int) bool {
+		return tools[i]["name"].(string) < tools[j]["name"].(string)
+	})
 	return tools, nil
 }
 
@@ -412,20 +713,25 @@ func (s *Server) listTools() ([]map[string]any, error) {
 // callTool is the buffered form: everything the skill produced, once it is
 // done. Used for a client that did not ask for a stream.
 func (s *Server) callTool(name string, arguments map[string]any) (any, *rpcError) {
-	return s.callToolStreaming(context.Background(), name, arguments, nil)
+	return s.callToolStreaming(context.Background(), name, arguments, nil, false)
 }
 
 // callToolStreaming runs the skill through the standard client path, reporting
 // each text chunk to emit as it arrives. emit may be nil.
+//
+// When ctx ends before the call does, the wait ends with it. cancels decides
+// what that means for the work: true, and the kernel is told to abandon the
+// chain this call started, so that whatever is still working on it is asked to
+// stop; false, and this side only stops listening.
 func (s *Server) callToolStreaming(ctx context.Context, name string, arguments map[string]any,
-	emit func(string)) (any, *rpcError) {
+	emit func(string), cancels bool) (any, *rpcError) {
 
 	if emit == nil {
 		emit = func(string) {}
 	}
 	skills, err := s.skills()
 	if err != nil {
-		return nil, &rpcError{-32603, err.Error()}
+		return nil, &rpcError{Code: -32603, Message: err.Error()}
 	}
 	var target *skillInfo
 	for i := range skills {
@@ -435,7 +741,7 @@ func (s *Server) callToolStreaming(ctx context.Context, name string, arguments m
 		}
 	}
 	if target == nil || len(target.Ports.Ingress) == 0 {
-		return nil, &rpcError{-32602, "unknown tool: " + name}
+		return nil, &rpcError{Code: -32602, Message: "unknown tool: " + name}
 	}
 	ingress := target.Ports.Ingress[0]
 
@@ -460,7 +766,7 @@ func (s *Server) callToolStreaming(ctx context.Context, name string, arguments m
 	// A rejected graph used to be discarded here, so the failure surfaced later
 	// as an unexplained timeout on the stream instead of as the refusal it was.
 	if err := s.postGraph(graph); err != nil {
-		return nil, &rpcError{-32603, err.Error()}
+		return nil, &rpcError{Code: -32603, Message: err.Error()}
 	}
 
 	// Client session over the public WS — the same path any client uses.
@@ -469,19 +775,45 @@ func (s *Server) callToolStreaming(ctx context.Context, name string, arguments m
 	s.authorize(wsHeader)
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, wsHeader)
 	if err != nil {
-		return nil, &rpcError{-32603, err.Error()}
+		return nil, &rpcError{Code: -32603, Message: err.Error()}
 	}
 	defer conn.Close()
 
+	// Two goroutines write to this socket — this one, and the one below that
+	// watches for a hang-up — and a gorilla connection takes one writer at a
+	// time. started is the id of the delivery this call made, once it has made
+	// one: the id a `cancel` has to name.
+	var (
+		writeMu sync.Mutex
+		started string
+	)
+	write := func(e channel.Envelope) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return conn.WriteJSON(e)
+	}
+
 	// An agent that hangs up mid-call should not leave this session reading
-	// until its deadline: ReadJSON has no context form, so cancellation closes
-	// the socket underneath it. The kernel then suppresses the abandoned chain
-	// on its own — that guarantee is the executor's, not this projection's.
+	// until its deadline: ReadJSON has no context form, so the socket is closed
+	// underneath it. Closing alone ends the session, and nothing the chain
+	// still produces is delivered to anyone — but it does not tell an Expertise
+	// that is halfway through the work to stop. A `cancel` naming the delivery
+	// does (C3, "Cancel"): the executor passes it on to whoever is working on
+	// the chain, and `aura guard` passes it on to the server behind the tool.
 	ctxDone := make(chan struct{})
 	defer close(ctxDone)
 	go func() {
 		select {
 		case <-ctx.Done():
+			writeMu.Lock()
+			if cancels && started != "" {
+				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				_ = conn.WriteJSON(channel.Envelope{
+					V: channel.ProtocolMajor, ID: channel.NewID(), CauseID: started,
+					Kind: channel.KindCancel,
+				})
+			}
+			writeMu.Unlock()
 			_ = conn.Close()
 		case <-ctxDone:
 		}
@@ -491,7 +823,7 @@ func (s *Server) callToolStreaming(ctx context.Context, name string, arguments m
 
 	var hello channel.Envelope
 	if err := conn.ReadJSON(&hello); err != nil {
-		return nil, &rpcError{-32603, err.Error()}
+		return nil, &rpcError{Code: -32603, Message: err.Error()}
 	}
 	if hello.Kind == channel.KindError {
 		return toolError(string(hello.Payload)), nil
@@ -514,8 +846,14 @@ func (s *Server) callToolStreaming(ctx context.Context, name string, arguments m
 		Idem:   "mcp:" + channel.NewID(),
 		Schema: ingress.Schema, Kind: channel.KindData, Payload: payload,
 	}
-	if err := conn.WriteJSON(env); err != nil {
-		return nil, &rpcError{-32603, err.Error()}
+	writeMu.Lock()
+	err = conn.WriteJSON(env)
+	if err == nil {
+		started = env.ID
+	}
+	writeMu.Unlock()
+	if err != nil {
+		return nil, &rpcError{Code: -32603, Message: err.Error()}
 	}
 
 	// Collect: streamed text joins until final; a single structured reply
@@ -572,11 +910,11 @@ func (s *Server) callToolStreaming(ctx context.Context, name string, arguments m
 				Approve  bool             `json:"approve"`
 				Approval *ledger.Approval `json:"approval,omitempty"`
 			}{approved, signed})
-			if err := conn.WriteJSON(channel.Envelope{
+			if err := write(channel.Envelope{
 				V: channel.ProtocolMajor, ID: channel.NewID(), CauseID: reply.ID,
 				Kind: channel.KindConfirmResponse, Payload: decision,
 			}); err != nil {
-				return nil, &rpcError{-32603, err.Error()}
+				return nil, &rpcError{Code: -32603, Message: err.Error()}
 			}
 			if !approved {
 				return toolError(deniedBecause(reply.ID)), nil

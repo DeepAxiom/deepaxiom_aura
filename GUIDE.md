@@ -2953,6 +2953,42 @@ an external agent could read through this node and never act through it. See
 [Guarding an agent's tools](#guarding-an-agents-tools), which is what that
 unlocked.
 
+**It speaks both generations of the protocol, on the one endpoint.** MCP
+2026-07-28 removed the handshake: there is no `initialize` and no session,
+every request says which revision it is and who is asking, and says it again in
+HTTP headers so that a proxy can route on it without reading the body. A client
+that makes such a request is served that way. `server/discover` says what this
+node speaks, every result is marked `resultType: "complete"` and names the
+server that answered, and a request whose headers disagree with its body is
+refused with the revision's own error rather than guessed at. A client that
+opens with `initialize` is served as it always was, in the revision it asks
+for — 2025-11-25, 2025-06-18 or 2025-03-26. Nothing is configured, and a
+request is one or the other from its first byte.
+
+The two generations mean opposite things by a dropped connection, and the node
+follows each. In 2026-07-28 closing the connection *is* the cancellation: the
+chain the call started is cancelled, the kernel stops routing it, and every
+Expertise working on it is asked to stop. The revisions before it say a drop is
+not a cancellation, so there nothing is asked to stop: a call waiting on one
+JSON body runs to its end, and one being streamed is no longer listened to.
+
+What it does not do. Of the 2026-07-28 methods it answers `server/discover`,
+`tools/list` and `tools/call`; anything else is `404`, method not found. A gate
+still holds the request open until a person answers — it is not returned as an
+`input_required` result for the client to come back to. A legacy client's
+`notifications/cancelled` is accepted and ignored: this server issues no
+session, so it has nothing to tell one caller's request 7 from another's. And
+access is the node's bearer token; the OAuth flow MCP describes for protected
+servers is not offered. A request that carries an `Origin` the node does not
+allow is refused, which is the DNS-rebinding guard the specification asks of an
+HTTP server.
+
+CI runs this border against the official Go SDK rather than against the
+kernel's own reading of the specification
+([`scripts/mcp_interop_check.py`](scripts/mcp_interop_check.py)): its client is
+served at 2026-07-28 with no handshake on the wire, and at each older revision
+with one.
+
 **A2A Agent Card** at `/.well-known/agent-card.json`, built from the live
 catalog, so other agents can discover this node and its Expertises. It has the
 shape of A2A 1.0, and it is signed.
@@ -3086,10 +3122,53 @@ config is managed, and decorative where it is not. There is no network
 enforcement, no egress control, and no attempt to detect an agent routing
 around it.
 
-Two smaller limits worth knowing: an in-flight `tools/call` cannot be
-cancelled, because MCP has no cancellation for one — the kernel suppresses
-whatever the abandoned chain would have produced, but the upstream server keeps
-working. And a gated call holds the agent's request open while it waits, which
+**It speaks to each server in the protocol that server has.** Guard's first
+question to a server is `server/discover`, the one request every MCP 2026-07-28
+server must answer. A server that answers it is spoken to in that revision: no
+handshake, every request carrying its version, and the standard headers — the
+method, the tool's name, and any argument the tool's schema marks
+`x-mcp-header`, repeated in an `Mcp-Param-` header and encoded when the value
+does not fit in one as it is. A server that answers anything else — an error of
+any kind, a success that is not a discovery result, or nothing at all — gets
+the `initialize` handshake: asked for 2025-11-25, and accepted in whichever of
+2025-11-25, 2025-06-18, 2025-03-26 or 2024-11-05 the server answers with. The
+session id it hands out is presented on every request after it and ended on
+shutdown. A stdio server that dies of being asked
+a question before its handshake is started again and given the handshake first.
+Which of the two a server turned out to be is in guard's log, one line each:
+
+```
+guard: upstream connected server=<name> protocol=2026-07-28 era="per-request metadata, no handshake" tools=<n>
+guard: upstream connected server=<name> protocol=2025-06-18 era="initialize handshake" tools=<n>
+```
+
+A tool whose `x-mcp-header` marks break the revision's rules is left out — the
+revision requires that of a client — and guard says so in its log, so the tool
+is not quietly missing. A tool that answers by asking its caller a question (an
+`input_required` result: an elicitation, a sampling request) fails with an
+error that says so; guard has no person and no model to answer on a server's
+behalf.
+
+**Stopping a call that is under way.** When the chain a call belongs to is
+cancelled — the agent hung up on a 2026-07-28 connection, or a client sent
+`cancel` — guard ends the call upstream, in the way that server's transport and
+revision use: by closing the connection to a 2026-07-28 server over HTTP, by
+closing it and sending `notifications/cancelled` to an older one, and by
+`notifications/cancelled` over stdio. Whether the tool then stops is the
+server's own business. The official Go SDK, for one, passes a dropped
+connection on to a tool only when the server opted in
+(`PropagateRequestCancellation`), and a tool that has already acted has acted:
+this stops work, it does not undo any.
+
+Both directions are run in CI against servers built on the official Go SDK — a
+2026-07-28-only one, a handshake-only one and one that keeps both, over HTTP
+and over stdio — by
+[`scripts/mcp_interop_check.py`](scripts/mcp_interop_check.py).
+
+Two limits worth knowing. A server that wants OAuth is logged as unreachable,
+with the `401` it answered, and is not guarded: guard sends the headers its
+config gives it — a static token works — and does not run an authorization
+flow. And a gated call holds the agent's request open while it waits, which
 some agents will time out on before a human gets there.
 
 ---
@@ -3395,8 +3474,8 @@ application logs nobody can prove were not edited.
 
 `aura up` with no flags binds **loopback**, generates a **bearer token** on
 first start (written `0600`, printed once, reused on restart), requires it on
-`/v1/*`, `/ws/*`, `/mcp` and the A2A card, and checks the **WebSocket Origin**
-against an allowlist. `--listen 0.0.0.0` is an explicit opt-out that prints a
+`/v1/*`, `/ws/*`, `/mcp` and the A2A card, and checks the **Origin** of a
+WebSocket upgrade and of a request to `/mcp` against an allowlist. `--listen 0.0.0.0` is an explicit opt-out that prints a
 warning; `--tls-cert`/`--tls-key` terminate TLS; `--no-auth` disables the token
 for a single-user loopback node and says so loudly at startup.
 
@@ -3917,7 +3996,7 @@ was exercised manually and works, but nothing stops a regression.
 | Explainability + replay | `aura why` (LLM-narrated), `aura replay` | Hand-verified |
 | Legacy OpenAPI projection | `aura connect` → operations as Expertises, four safeties | Tested (`projection` 61%) |
 | Federable registry | `aura publish/add/run`, Ed25519 + trust-on-first-use | Tested (`signing` 90%, `hub` 81%) |
-| Standard borders | MCP server, a signed A2A 1.0 Agent Card, OpenTelemetry export with GenAI inference spans | MCP tested (63%). The card is fetched, parsed and verified by the A2A reference SDK in CI; the A2A message protocol is not implemented. Spans are tested, and a real node's inference spans are checked against a collector the test controls; not sent to Jaeger or Tempo |
+| Standard borders | MCP server, a signed A2A 1.0 Agent Card, OpenTelemetry export with GenAI inference spans | MCP tested in both protocol generations (`mcpsrv` 83.9%) and run against the official Go SDK in CI. The card is fetched, parsed and verified by the A2A reference SDK in CI; the A2A message protocol is not implemented. Spans are tested, and a real node's inference spans are checked against a collector the test controls; not sent to Jaeger or Tempo |
 | Node federation | `aura federate`, resolution across nodes | Tested (`fed` 87%) |
 | Negotiated transport, LAN/same-host (Phase 3) | One pooled connection per federated capability instead of one dial per envelope; cancel-by-envelope, not socket-close; measured route classification (`aura federate` prints it) | Tested — connection reuse, concurrent-relay demux, cancel-doesn't-affect-a-peer, self-heal after a drop |
 | Effect ledger (C4) | Hash-chained, signed attestation of every effect; `aura verify`, `GET /v1/ledger[/verify]` | Tested (`ledger` 89%); tamper-detection proven by a CI job driving a real binary |
@@ -3946,9 +4025,9 @@ was exercised manually and works, but nothing stops a regression.
 | QUIC / WebTransport transport (C3 QoS, made real) | The three QoS classes become three transport primitives: `realtime` a QUIC datagram (or its own stream when oversized), `reliable` one ordered stream, `bulk` a stream per transfer. Served on the same port number as TCP; a peer that cannot reach UDP keeps the WebSocket path | Tested against a real QUIC client, not mocked — FIFO on the reliable lane, a realtime frame arriving as an actual datagram, oversized-frame fallback, `bulk` not delaying a terminal envelope, a producer that never blocks, and an Expertise registering over WebTransport into the real gateway (`wtsrv` 78.5%) |
 | Wasm Expertises, real sandbox (Phase 3) | `format: wasm` on wazero — `filesystem` (WASI preopen) and `egress_http` (custom `env.http_fetch` host import, exact-hostname allowlist) both enforced, not printed declarations; hosted in-process, never a separate OS process | Tested against real compiled `GOOS=wasip1` guests, not mocked (`wasmrt` + `gateway` end-to-end; concurrency-tested permission scoping) |
 | Postgres CDC (Phase 3) | `expertise/postgres-cdc` — logical replication (`test_decoding`, no extension install) becomes `std/db-change@1` causal events, one per row change | Tested against a real Docker `postgres:16`, not mocked — INSERT/UPDATE/DELETE, NULL round-trip, table filter |
-| MCP client + streaming border | `internal/mcpcli` — an MCP client over stdio and Streamable HTTP; and `tools/call` on the server side now answers an event stream, so an Expertise's output reaches an agent as it is produced | Tested — stdio against a real subprocess (concurrent demux, cancellation, server exit), SSE unwrapping, pagination, and the streaming border end to end (`mcpcli` 89.6%, `mcpsrv` 83.2%) |
+| MCP client + streaming border | `internal/mcpcli` — an MCP client over stdio and Streamable HTTP that speaks 2026-07-28 to a server that has it and the handshake revisions to one that does not; and `tools/call` on the server side answers an event stream, so an Expertise's output reaches an agent as it is produced | Tested — stdio against a real subprocess (concurrent demux, cancellation, server exit, a server that dies of the first question), which generation a server belongs to however it refuses the question, header mirroring, SSE unwrapping, pagination, and the streaming border end to end (`mcpcli` 87.8%, `mcpsrv` 83.9%, `mcpwire` 100.0%). Both borders are also run against the official Go SDK in CI |
 | Answerable gates | A human-approval gate raised by a programmatic client is parked in a node-level queue and answered from the UI, `aura approve`, or `POST /v1/approvals/{id}`; unanswered, it denies itself | Tested — approve, deny, expiry-denies-rather-than-hangs, double-resolve, and the no-queue fallback that still refuses (`approvals` 100%) |
-| `aura guard` (MCP tools behind the checkpoint) | The MCP servers an agent already uses are registered as Expertises — `motor` unless the operator opts into trusting `readOnlyHint` — so every tool call passes policy, gate and ledger without guard implementing any of them | Tested end to end against a real gateway and executor: the upstream server is **not** called before approval, **is** after one, a denial never reaches it, and untrusted annotations still gate (`guard` 80.9%) |
+| `aura guard` (MCP tools behind the checkpoint) | The MCP servers an agent already uses are registered as Expertises — `motor` unless the operator opts into trusting `readOnlyHint` — so every tool call passes policy, gate and ledger without guard implementing any of them | Tested end to end against a real gateway and executor: the upstream server is **not** called before approval, **is** after one, a denial never reaches it, untrusted annotations still gate, and a cancelled chain ends the call on the upstream server (`guard` 82.8%) |
 | Event-log fsync on the delivery path | `AppendEvent` is one transaction per envelope on the hot path; SQLite's default `synchronous=FULL` made every streamed token pay an fsync. Now `NORMAL` (overridable with `AURA_SQLITE_SYNCHRONOUS`) | Measured, not asserted: 82 → 1,584 envelope round-trips/sec through the real gateway and executor, p50 12.0 ms → 0.42 ms on one developer machine. The change also exposed a latent boundary bug in the ingress dedup window, fixed with it |
 
 ### What "streaming and persistent" does and doesn't mean yet
@@ -3995,38 +4074,43 @@ falls:
   that dies is replaced by a standby on the same host; a *machine* that dies
   takes the data directory with it, and nothing ships the log elsewhere yet.
 - <a id="partial-test-coverage"></a>**Partial test coverage, concentrated in
-  the core.** Measured by `go test ./... -cover`:
+  the core.** Measured by `go test ./... -cover`, in one run on Linux:
 
   | Package | Coverage | | Package | Coverage |
   |---|---|---|---|---|
-  | `config` | 100.0% | | `hub` | 81.2% |
-  | `approvals` | 97.6% | | `guard` | 80.9% |
-  | `channel` | 97.5% | | `wtsrv` | 79.7% |
-  | `signing` | 90.4% | | `registry` | 78.8% |
-  | `approver` | 90.0% | | `identity` | 78.3% |
-  | `sandbox` | 89.7% | | `mcpsrv` | 75.6% |
-  | `mcpcli` | 89.6% | | `ledger` | 75.3% |
-  | `fed` | 86.4% | | `projection` | 58.6% |
-  | `broker` | 86.2% | | `gateway` | 54.1% |
-  | `wasmrt` | 85.6% | | `store` | 53.7% |
-  | `executor` | 84.2% | | `grammar` | 52.3% |
-  | `seglog` | 83.2% | | `cmd/aura` | **8.8%** |
+  | `config` | 100.0% | | `guard` | 82.8% |
+  | `mcpwire` | 100.0% | | `seglog` | 82.8% |
+  | `otel` | 93.5% | | `hub` | 81.2% |
+  | `infer` | 92.3% | | `identity` | 78.3% |
+  | `approvals` | 91.3% | | `wtsrv` | 78.1% |
+  | `signing` | 90.4% | | `lease` | 76.6% |
+  | `approver` | 90.0% | | `channel` | 76.5% |
+  | `sandbox` | 89.7% | | `ledger` | 76.4% |
+  | `executor` | 87.8% | | `registry` | 70.6% |
+  | `mcpcli` | 87.8% | | `gateway` | 63.9% |
+  | `a2a` | 86.8% | | `projection` | 58.6% |
+  | `fed` | 86.4% | | `grammar` | 52.3% |
+  | `wasmrt` | 86.3% | | `store` | 50.6% |
+  | `broker` | 85.9% | | `cmd/aura` | 21.5% |
+  | `mcpsrv` | 83.9% | | `demo` | 18.6% |
 
-  No package is at zero. `internal/` overall is at **71.5%**; the whole-module
-  figure (`go test ./...`, all packages) is **52.6%**, and the gap between the
-  two is `cmd/aura`: roughly 3,200 lines of CLI at 8.8%, exercised by running
-  real nodes end to end rather than by unit tests — `aura verify`'s core logic
-  is the exception, tested directly (see [Security model](#security-model)).
+  `internal/` overall is at **65.0%** and the whole module at **54.4%**. Three
+  packages hold both figures down, each for its own reason. `cmd/aura` is the
+  CLI — about 8,700 lines at 21.5% — exercised by running real nodes end to
+  end rather than by unit tests; `aura verify`'s core logic is the exception,
+  tested directly (see [Security model](#security-model)). `demo` is the code
+  behind `aura demo`, which CI runs whole and headless rather than piece by
+  piece. And two packages have no tests at all: `cmd/loadgen`, a load
+  generator, and `internal/spec`, which is generated constants.
 
-  These are re-measured on every release rather than carried forward, because
-  this table has drifted before and the drift always ran the same direction: a
-  package grew, its tests did not, and the old number kept being quoted. Two
-  still sit lower than a reader might expect. `gateway` (54.1%) and `store`
-  (53.7%) both carry large accessor surfaces whose error paths are untested —
-  the guarantees they implement are covered thoroughly, the plumbing around
-  them is not. `cmd/aura` is the honest outlier and always has been: it is
-  argument parsing and output formatting over logic that is tested where it
-  lives.
+  These are re-measured rather than carried forward, because this table has
+  drifted before and the drift always ran the same direction: a package grew,
+  its tests did not, and the old number kept being quoted. Two still sit lower
+  than a reader might expect. `gateway` (63.9%) and `store` (50.6%) both carry
+  large accessor surfaces whose error paths are untested — the guarantees they
+  implement are covered thoroughly, the plumbing around them is not. `cmd/aura`
+  is the honest outlier and always has been: it is argument parsing and output
+  formatting over logic that is tested where it lives.
 
   The UI's tests cover the layers where a mistake reaches the kernel or misreads
   a contract: the graph model against the same C2 conformance vectors the kernel

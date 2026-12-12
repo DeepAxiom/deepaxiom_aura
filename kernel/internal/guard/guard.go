@@ -276,6 +276,21 @@ func (g *Guard) Run(ctx context.Context) error {
 			_ = c.Close()
 			continue
 		}
+		// Which protocol this server turned out to speak is worth a line: it is
+		// the first thing to know when a server that worked yesterday does not
+		// today.
+		era := "initialize handshake"
+		if c.Modern {
+			era = "per-request metadata, no handshake"
+		}
+		g.log.Info("guard: upstream connected", "server", name,
+			"protocol", c.Version, "era", era, "tools", len(tools))
+		// A tool left out is a tool the agent cannot call through this guard,
+		// so it is said out loud rather than quietly missing from the table.
+		for _, r := range c.Rejected() {
+			g.log.Warn("guard: tool left out, its definition breaks the protocol's header rules",
+				"server", name, "tool", r.Name, "reason", r.Reason)
+		}
 		conns = append(conns, conn{up: up, client: c, tools: tools})
 		g.mu.Lock()
 		g.closer = append(g.closer, c.Close)
@@ -425,8 +440,10 @@ func (g *Guard) session(ctx context.Context, client *mcpcli.Client, tool mcpcli.
 		}
 	}()
 
+	calls := flights{by: map[string]map[uint64]context.CancelFunc{}}
+
+	// Only this loop numbers the calls, so the counter needs no lock.
 	var seq uint64
-	var seqMu sync.Mutex
 	for {
 		var env channel.Envelope
 		if err := conn.ReadJSON(&env); err != nil {
@@ -434,23 +451,87 @@ func (g *Guard) session(ctx context.Context, client *mcpcli.Client, tool mcpcli.
 		}
 		switch env.Kind {
 		case channel.KindData:
+			seq++
+			n := seq
+			callCtx, cancel := context.WithCancel(ctx)
+			calls.add(env, n, cancel)
 			go func(in channel.Envelope) {
-				seqMu.Lock()
-				seq++
-				n := seq
-				seqMu.Unlock()
-				out := g.invoke(ctx, client, tool, in, n)
+				defer func() {
+					calls.done(in, n)
+					cancel()
+				}()
+				out := g.invoke(callCtx, client, tool, in, n)
 				if err := send(out); err != nil {
 					g.log.Error("guard: reply failed", "skill", m.ID, "err", err)
 				}
 			}(env)
 		case channel.KindCancel:
-			// Nothing to do beyond letting it drop: MCP has no cancellation for
-			// an in-flight tools/call, and the kernel suppresses whatever this
-			// chain would have produced anyway. Recorded, not pretended about.
-			g.log.Info("guard: cancel received", "skill", m.ID, "cause", env.CauseID)
+			// The kernel already suppresses whatever this chain would have
+			// produced; what is left to do is stop the server working on it.
+			// Ending the call's context is how the client says so — it hangs
+			// up, or sends the protocol's cancellation, whichever the server's
+			// transport and revision call for. A server may ignore it, and a
+			// tool that has already acted has acted: this stops work, it does
+			// not undo any.
+			stopped := calls.cancel(env)
+			g.log.Info("guard: cancel received", "skill", m.ID, "cause", env.CauseID,
+				"calls_stopped", stopped)
 		}
 	}
+}
+
+// flights is the upstream calls one registration has under way, filed under
+// what the kernel will call each of them when it asks for one to stop.
+//
+// That name is the `cause_id` the delivery arrived with, within its session —
+// not the delivery's own id. The kernel forwards a `cancel` carrying exactly
+// that pair (C3, "Cancel"; the SDKs key on the same thing), because it is the
+// one id both sides of a hop have seen.
+type flights struct {
+	mu sync.Mutex
+	by map[string]map[uint64]context.CancelFunc
+}
+
+func flightKey(e channel.Envelope) string { return e.Session + "\x00" + e.CauseID }
+
+func (f *flights) add(delivery channel.Envelope, n uint64, cancel context.CancelFunc) {
+	if delivery.CauseID == "" {
+		return // nothing a cancel could name
+	}
+	k := flightKey(delivery)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.by[k] == nil {
+		f.by[k] = map[uint64]context.CancelFunc{}
+	}
+	f.by[k][n] = cancel
+}
+
+func (f *flights) done(delivery channel.Envelope, n uint64) {
+	k := flightKey(delivery)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.by[k], n)
+	if len(f.by[k]) == 0 {
+		delete(f.by, k)
+	}
+}
+
+// cancel ends every call filed under what this `cancel` names, and reports how
+// many there were.
+func (f *flights) cancel(c channel.Envelope) int {
+	if c.CauseID == "" {
+		return 0
+	}
+	k := flightKey(c)
+	f.mu.Lock()
+	stop := f.by[k]
+	delete(f.by, k)
+	f.mu.Unlock()
+	for _, cancel := range stop {
+		cancel()
+	}
+	return len(stop)
 }
 
 // invoke performs the upstream call for one delivered envelope.

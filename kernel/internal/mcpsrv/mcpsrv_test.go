@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"aura/kernel/internal/mcpwire"
 )
 
 // mcpsrv is one of the four milestones that rested entirely on hand
@@ -105,8 +107,9 @@ func TestInitializeAnnouncesTheProtocol(t *testing.T) {
 	s := &Server{BaseURL: node.srv.URL, Version: "9.9.9", Log: testLogger()}
 
 	res, _ := call(t, s, "initialize", nil)["result"].(map[string]any)
-	if res["protocolVersion"] != protocolVersion {
-		t.Errorf("protocolVersion = %v, want %q", res["protocolVersion"], protocolVersion)
+	// A client that names no version gets the newest one the handshake has.
+	if res["protocolVersion"] != mcpwire.LatestLegacy {
+		t.Errorf("protocolVersion = %v, want %q", res["protocolVersion"], mcpwire.LatestLegacy)
 	}
 	info, _ := res["serverInfo"].(map[string]any)
 	if info["version"] != "9.9.9" {

@@ -547,9 +547,10 @@ De solo lectura por defecto, con dry-run y promoción por operación antes de qu
 nada escriba. Los webhooks entran, los Expertises `sensorial` envuelven sistemas que
 empujan, y los Expertises de inversión de control marcan *hacia afuera* para correr
 detrás de NAT sin puertos de entrada. En las fronteras: un **servidor MCP** (cada
-Expertise es una herramienta para Claude Code o Cursor, y `tools/call` hace
-streaming), una tarjeta de descubrimiento A2A, y exportación OpenTelemetry del
-árbol causal.
+Expertise es una herramienta para Claude Code o Cursor, `tools/call` hace
+streaming, y a un cliente se lo atiende en MCP 2026-07-28 o en las revisiones
+con handshake anteriores, la que hable), una tarjeta de descubrimiento A2A, y
+exportación OpenTelemetry del árbol causal.
 
 Una llamada a herramienta MCP vuelve con los recibos de lo que hizo — capability,
 decisión, resultado, y el humano que lo firmó — en `_meta`, así la evidencia viaja

@@ -530,8 +530,9 @@ Read-only by default, with dry-run and per-operation promotion before anything
 writes. Webhooks come in, `sensorial` Expertises wrap systems that push, and
 inversion-of-control Expertises dial *out* so they run behind NAT with no inbound
 ports. At the borders: an **MCP server** (every Expertise is a tool for Claude Code
-or Cursor, and `tools/call` streams), an A2A discovery card, and OpenTelemetry
-export of the causal tree.
+or Cursor, `tools/call` streams, and a client is served in MCP 2026-07-28 or in
+the handshake revisions before it, whichever it speaks), an A2A discovery card,
+and OpenTelemetry export of the causal tree.
 
 An MCP tool call comes back with the receipts for what it did — capability,
 decision, outcome, and the human who signed for it — in `_meta`, so the evidence

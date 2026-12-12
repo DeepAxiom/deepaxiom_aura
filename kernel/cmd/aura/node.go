@@ -383,6 +383,11 @@ func buildNode(opt nodeOptions) (*node, error) {
 		Version: version, Token: token, Log: log, Approvals: appr,
 		NodeID: ident.ID,
 	}
+	if auth != nil {
+		// One allowlist for every browser-reachable door: a page that may not
+		// open this node's WebSocket may not post to its MCP endpoint either.
+		mcp.CheckOrigin = auth.CheckOrigin
+	}
 
 	gw := &gateway.Gateway{
 		Node: ident, Reg: reg, St: st, Mgr: mgr, Proj: proj,

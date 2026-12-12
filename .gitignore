@@ -8,6 +8,8 @@ media/aura-media.exe
 # way to check a cross-compile, and it should not leave the tree dirty.
 kernel/aura-*
 media/aura-media-*
+# The official-SDK counterpart ci.yml builds for scripts/mcp_interop_check.py.
+scripts/mcp_interop/mcp_interop
 *.exe
 *.exe~
 *.db

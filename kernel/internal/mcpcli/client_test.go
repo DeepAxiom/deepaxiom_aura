@@ -9,9 +9,22 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"aura/kernel/internal/mcpwire"
 )
 
-// A fake MCP server over HTTP, answering the three methods a client uses.
+// quickProbe shortens how long a server gets to answer the era probe, for
+// tests whose server never answers it.
+func quickProbe(t *testing.T) {
+	t.Helper()
+	old := probeTimeout
+	probeTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { probeTimeout = old })
+}
+
+// A fake MCP server over HTTP, answering the three methods a client uses. It
+// is a legacy server: it knows nothing of server/discover and answers it the
+// way it answers anything it does not know, with an empty success.
 func fakeServer(t *testing.T, opts fakeOpts) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -29,7 +42,7 @@ func fakeServer(t *testing.T, opts fakeOpts) *httptest.Server {
 		switch req.Method {
 		case "initialize":
 			result = map[string]any{
-				"protocolVersion": ProtocolVersion,
+				"protocolVersion": mcpwire.V20250618,
 				"serverInfo":      map[string]any{"name": "fake", "version": "1.2.3"},
 			}
 		case "tools/list":
@@ -192,6 +205,7 @@ func TestServerErrorSurfacesAsRPCError(t *testing.T) {
 }
 
 func TestContextCancellationReleasesCaller(t *testing.T) {
+	quickProbe(t)
 	block := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -228,6 +242,7 @@ func TestContextCancellationReleasesCaller(t *testing.T) {
 // must not stall the client for its whole request timeout — this used to turn
 // a single unresponsive server into a two-minute hang at startup.
 func TestNotificationDoesNotStallInitialize(t *testing.T) {
+	quickProbe(t)
 	old := notifyTimeout
 	notifyTimeout = 100 * time.Millisecond
 	defer func() { notifyTimeout = old }()
