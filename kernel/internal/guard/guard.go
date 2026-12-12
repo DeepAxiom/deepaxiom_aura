@@ -44,6 +44,7 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -55,6 +56,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"aura/kernel/internal/channel"
+	"aura/kernel/internal/mcpauth"
 	"aura/kernel/internal/mcpcli"
 	"aura/kernel/internal/registry"
 	"aura/kernel/internal/spec"
@@ -68,6 +70,11 @@ type Upstream struct {
 	Env     map[string]string `json:"env,omitempty"`
 	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
+	// OAuth is what the operator says about authorizing with an HTTP server
+	// that asks for it. Nothing here is needed for the common case — a server
+	// that publishes its metadata and registers clients on request — and
+	// nothing here is a secret.
+	OAuth *mcpauth.Settings `json:"oauth,omitempty"`
 	// Disabled mirrors the field the desktop clients write, so a server the
 	// operator already turned off there does not come back to life here.
 	Disabled bool `json:"disabled,omitempty"`
@@ -123,6 +130,12 @@ type Options struct {
 	// registering anything — the same courtesy `aura connect` extends before
 	// projecting an OpenAPI spec onto a live system.
 	DryRun bool
+	// Tokens is where `aura guard login` left the grants for servers that want
+	// authorization. Nil presents no token to anyone.
+	Tokens *mcpauth.Store
+	// LoginHint is the command that authorizes a server, for the log line that
+	// says one is needed. It is handed the server's name.
+	LoginHint func(server string) string
 }
 
 // Guard fronts a set of MCP servers.
@@ -267,12 +280,16 @@ func (g *Guard) Run(ctx context.Context) error {
 			// One unreachable server must not take the others down: a guard
 			// that refuses to start because an optional tool server is missing
 			// is a guard the operator turns off.
-			g.log.Error("guard: upstream unreachable", "server", name, "err", err)
+			if !g.wantsLogin(name, err) {
+				g.log.Error("guard: upstream unreachable", "server", name, "err", err)
+			}
 			continue
 		}
 		tools, err := c.ListTools(ctx)
 		if err != nil {
-			g.log.Error("guard: tools/list failed", "server", name, "err", err)
+			if !g.wantsLogin(name, err) {
+				g.log.Error("guard: tools/list failed", "server", name, "err", err)
+			}
 			_ = c.Close()
 			continue
 		}
@@ -330,9 +347,10 @@ func (g *Guard) Run(ctx context.Context) error {
 				continue
 			}
 			wg.Add(1)
+			server := cn.up.Name
 			go func(client *mcpcli.Client, tool mcpcli.Tool, man registry.Manifest) {
 				defer wg.Done()
-				g.serve(ctx, client, tool, man)
+				g.serve(ctx, server, client, tool, man)
 			}(cn.client, t, m)
 		}
 	}
@@ -352,6 +370,45 @@ func (g *Guard) closeAll() {
 	}
 }
 
+// wantsLogin recognises a server that is there and will not talk until
+// somebody authorizes this client, and says so in a line the operator can act
+// on. That is a different thing from a server that cannot be reached, and a
+// log that called both "unreachable" would send someone to check the network.
+func (g *Guard) wantsLogin(server string, err error) bool {
+	var need *mcpauth.NeedsLoginError
+	var refused *mcpcli.HTTPError
+	reason := ""
+	switch {
+	case errors.As(err, &need):
+		reason = need.Reason
+	case errors.As(err, &refused) && refused.Status == http.StatusUnauthorized:
+		// A 401 this guard has no grant to answer, from a server that did not
+		// say it wants a bearer token. It may still be one that does.
+		reason = "it answered 401; if it uses OAuth, logging in is what it is waiting for"
+	default:
+		return false
+	}
+	args := []any{"server", server, "reason", reason}
+	if g.opts.LoginHint != nil {
+		args = append(args, "run", g.opts.LoginHint(server))
+	}
+	g.log.Error("guard: upstream wants authorization", args...)
+	return true
+}
+
+// tokens is the token source for one HTTP upstream, or nil: when there is no
+// store, and for an address a token must not travel to.
+func (g *Guard) tokens(up Upstream) mcpcli.Authorizer {
+	if g.opts.Tokens == nil {
+		return nil
+	}
+	src, err := mcpauth.NewSource(g.opts.Tokens, up.URL, nil)
+	if err != nil {
+		return nil
+	}
+	return src
+}
+
 func (g *Guard) dial(ctx context.Context, up Upstream) (*mcpcli.Client, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -360,7 +417,7 @@ func (g *Guard) dial(ctx context.Context, up Upstream) (*mcpcli.Client, error) {
 		for k, v := range up.Headers {
 			h.Set(k, v)
 		}
-		return mcpcli.DialHTTP(dialCtx, up.URL, h)
+		return mcpcli.DialHTTPAuth(dialCtx, up.URL, h, g.tokens(up))
 	}
 	env := make([]string, 0, len(up.Env))
 	for k, v := range up.Env {
@@ -375,10 +432,10 @@ func (g *Guard) dial(ctx context.Context, up Upstream) (*mcpcli.Client, error) {
 // silently stops fronting a tool after a blip leaves the agent calling an
 // unguarded path, which is the one failure mode that must not be quiet. Losing
 // the connection therefore retries forever, with backoff, and says so.
-func (g *Guard) serve(ctx context.Context, client *mcpcli.Client, tool mcpcli.Tool, m registry.Manifest) {
+func (g *Guard) serve(ctx context.Context, server string, client *mcpcli.Client, tool mcpcli.Tool, m registry.Manifest) {
 	backoff := 500 * time.Millisecond
 	for ctx.Err() == nil {
-		err := g.session(ctx, client, tool, m)
+		err := g.session(ctx, server, client, tool, m)
 		if ctx.Err() != nil {
 			return
 		}
@@ -396,7 +453,7 @@ func (g *Guard) serve(ctx context.Context, client *mcpcli.Client, tool mcpcli.To
 }
 
 // session runs one registration for one tool.
-func (g *Guard) session(ctx context.Context, client *mcpcli.Client, tool mcpcli.Tool, m registry.Manifest) error {
+func (g *Guard) session(ctx context.Context, server string, client *mcpcli.Client, tool mcpcli.Tool, m registry.Manifest) error {
 	wsURL := strings.Replace(g.opts.BaseURL, "http", "ws", 1) + "/ws/skill"
 	hdr := http.Header{}
 	if g.opts.Token != "" {
@@ -460,7 +517,7 @@ func (g *Guard) session(ctx context.Context, client *mcpcli.Client, tool mcpcli.
 					calls.done(in, n)
 					cancel()
 				}()
-				out := g.invoke(callCtx, client, tool, in, n)
+				out := g.invoke(callCtx, server, client, tool, in, n)
 				if err := send(out); err != nil {
 					g.log.Error("guard: reply failed", "skill", m.ID, "err", err)
 				}
@@ -540,7 +597,7 @@ func (f *flights) cancel(c channel.Envelope) int {
 // may happen — policy consulted, gate approved if the capability is motor, the
 // effect sealed. So this does the narrow thing: unwrap arguments, call, wrap
 // the answer as std/api-response@1.
-func (g *Guard) invoke(ctx context.Context, client *mcpcli.Client, tool mcpcli.Tool,
+func (g *Guard) invoke(ctx context.Context, server string, client *mcpcli.Client, tool mcpcli.Tool,
 	in channel.Envelope, seq uint64) channel.Envelope {
 
 	reply := func(payload any) channel.Envelope {
@@ -572,6 +629,12 @@ func (g *Guard) invoke(ctx context.Context, client *mcpcli.Client, tool mcpcli.T
 
 	res, err := client.CallTool(callCtx, tool.Name, args)
 	if err != nil {
+		// A grant that ran out while the guard was up: the caller is told the
+		// call failed, and the operator is told what would fix it.
+		var need *mcpauth.NeedsLoginError
+		if errors.As(err, &need) {
+			g.wantsLogin(server, err)
+		}
 		return reply(map[string]any{"ok": false, "error": err.Error()})
 	}
 	out := map[string]any{"ok": !res.IsError}

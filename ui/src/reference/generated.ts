@@ -291,6 +291,16 @@ export const COMMANDS: CommandGroup[] = [
         "options": []
       },
       {
+        "syntax": "aura guard login --config <mcp-servers.json> [--server <name>] [--data <dir>] [--no-browser] [--wait 5m]",
+        "purpose": "Authorize this node with the HTTP servers in the file that ask for OAuth: it prints the authorization server's address, waits for the browser to come back, and keeps the grant in the data directory for aura guard to present and renew. A client secret, when a configured clientId has one, is read from MCP_CLIENT_SECRET.",
+        "options": []
+      },
+      {
+        "syntax": "aura guard logout --config <mcp-servers.json> [--server <name>] [--data <dir>]",
+        "purpose": "Forget those grants. They are deleted here, not revoked at the authorization server.",
+        "options": []
+      },
+      {
         "syntax": "aura approvals [--json] [--port 9080]",
         "purpose": "List the calls currently waiting for a human.",
         "options": []

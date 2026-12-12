@@ -680,6 +680,8 @@ no `aura chat "test" --graph echo` (esto último manda los flags como parte del 
 | Comando | Propósito |
 |---|---|
 | `aura guard --config <mcp-servers.json> [--dry-run] [--trust-annotations] [--port 9080]` | Pone por delante los servidores MCP que un agente ya usa, de modo que cada tool call pase por la policy, el gate y el ledger de este nodo. `--dry-run` informa qué se registraría y no cambia nada. Ver [Proteger las tools de un agente](#proteger-las-tools-de-un-agente). |
+| `aura guard login --config <mcp-servers.json> [--server <nombre>] [--data <dir>] [--no-browser] [--wait 5m]` | Autoriza a este nodo ante los servidores HTTP del archivo que piden OAuth: imprime la dirección del servidor de autorización, espera a que el navegador vuelva, y guarda el grant en el directorio de datos para que `aura guard` lo presente y lo renueve. Un client secret, cuando el `clientId` configurado tiene uno, se lee de `MCP_CLIENT_SECRET`. |
+| `aura guard logout --config <mcp-servers.json> [--server <nombre>] [--data <dir>]` | Olvida esos grants. Se borran aquí; no se revocan en el servidor de autorización. |
 | `aura approvals [--json] [--port 9080]` | Lista las llamadas que están esperando a un humano. |
 | `aura approve <id> [--as <operador>] [--deny] [--shown <label>=<ruta>] [--shown-digest <label>=<alg>:<hex>] [--port 9080]` | Responde una de ellas. Con `--as`, la respuesta se firma con la llave de ese operador y se sella en la entry. Con `--shown`, el archivo se hashea aquí y el digest entra dentro de esa firma, para que el registro diga qué tenía enfrente quien aprobó. |
 
@@ -3077,12 +3079,145 @@ de Go — uno que solo habla 2026-07-28, uno que solo tiene handshake y uno que
 conserva ambos, por HTTP y por stdio — con
 [`scripts/mcp_interop_check.py`](scripts/mcp_interop_check.py).
 
-Dos límites que conviene saber. Un servidor que quiere OAuth queda en el log
-como inalcanzable, con el `401` que respondió, y no se protege: guard manda los
-headers que le da su config — un token estático funciona — y no corre un flujo
-de autorización. Y una llamada gateada mantiene abierta la request del agente
-mientras espera, cosa que algunos agentes van a timeoutear antes de que llegue
-un humano.
+**Un servidor que pide OAuth.** Un servidor HTTP puede ser un recurso
+protegido: responde `401`, dice dónde está su servidor de autorización, y
+espera un token bearer que ese servidor haya emitido para él. Para eso alguien
+tiene que iniciar sesión, así que es un comando aparte, que se corre una vez en
+una terminal:
+
+```
+$ aura guard login --config servers.json
+
+  notes  http://127.0.0.1:9405/mcp
+
+  Open this address in a browser and authorize:
+
+    http://127.0.0.1:9405/as/authorize?client_id=registered-1&code_challenge=…&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A39349%2Fcallback&resource=http%3A%2F%2F127.0.0.1%3A9405%2Fmcp&response_type=code&scope=notes%3Aread+offline_access&state=…
+
+  Waiting for the answer. If the browser is on another machine, paste the
+  address it ends up at — it starts with http://localhost — here.
+  authorized — the server accepted the token and listed 5 tool(s)
+    issued by   http://127.0.0.1:9405/as
+    client      registered-1 (registered)
+    token for   http://127.0.0.1:9405/mcp
+    scopes      notes:read offline_access
+    expires     2026-12-12 02:41 — renewed without asking again
+    kept in     /tmp/d/mcp-oauth.json
+```
+
+Esa corrida es contra el servidor de prueba que usa CI (más abajo), no contra
+el de un producto. Sin `--server <nombre>` recorre todos los servidores HTTP
+del archivo e inicia sesión en los que la piden. Lo último que hace es pedirle
+al servidor sus tools con el token que acaba de recibir: un login que termina
+con un token que el servidor no acepta no funcionó, y ahí es donde se descubre.
+
+Un guard que arranca después presenta el token en cada request a ese servidor,
+lo renueva poco antes de que venza, lo renueva una vez más si el servidor lo
+rechaza igual, y guarda cada renovación. Mientras nadie haya iniciado sesión,
+el servidor no queda protegido, y el log de guard dice por qué y qué correr, en
+vez de llamarlo inalcanzable:
+
+```
+level=ERROR msg="guard: upstream wants authorization" server=notes reason="it asks for a token and nobody has authorized this client yet" run="aura guard login --config servers.json --server notes"
+```
+
+La misma línea aparece más tarde si un grant ya no se puede renovar, o si una
+llamada se rechaza por falta de scope. Esa llamada falla y lo dice; los scopes
+que faltaron quedan anotados, y el próximo login los pide junto con los que ya
+tenía. Un guard en marcha lee el grant de nuevo en cada llamada, así que volver
+a iniciar sesión no obliga a reiniciarlo. La excepción es un servidor al que
+guard no pudo conectarse al arrancar: no se vuelve a intentar, y para él hay
+que arrancar guard otra vez.
+
+El flujo es el que describe la especificación de autorización de MCP
+2026-07-28 — el código de autorización de OAuth 2.1, con PKCE — y cada chequeo
+está ahí por una manera concreta de ser engañado:
+
+- **Dónde está el servidor de autorización** sale de los metadatos de recurso
+  protegido del servidor (RFC 9728): en la dirección que nombra su `401`, y si
+  no en las dos direcciones well-known, primero la del path del propio
+  servidor. Unos metadatos que describen otro recurso se rechazan. Aceptarlos
+  dejaría que un servidor hiciera que guard pida un token destinado a otro y se
+  lo entregue.
+- **Los metadatos del propio servidor de autorización** se buscan en las
+  direcciones de RFC 8414 y de OpenID Connect, en el orden de la
+  especificación, y se usan solo si se llama a sí mismo exactamente con el
+  nombre con el que se lo buscó. Uno que no dice soportar PKCE con `S256` no se
+  usa. No se sigue ningún redirect, y http plano se acepta para todo esto solo
+  cuando el servidor MCP está en esta misma máquina.
+- **Un client id** se consigue en este orden: uno que registraste tú y pusiste
+  en la entrada; un documento de metadatos de cliente — su URL es el id — donde
+  el servidor de autorización los lee y configuraste uno; registro dinámico
+  (RFC 7591), como aplicación `native`, guardado por servidor de autorización y
+  reutilizado la próxima vez; y si nada de eso es posible, un error que dice
+  qué registrar.
+- **La request** nombra al servidor como su `resource` (RFC 8707) en el
+  endpoint de autorización y en el de token, y pide los scopes que nombró el
+  rechazo — o, si no nombró ninguno, los que listan los metadatos — más
+  `offline_access` donde el servidor de autorización lo ofrece.
+- **La respuesta** vuelve a `http://localhost:<puerto>/callback`, escuchando
+  solo en la interfaz de loopback. Tiene que traer el `state` que se mandó;
+  cualquier otra cosa que llegue al puerto se rechaza y no cambia nada.
+  Después, antes de que el código que trae vaya a ningún lado, el chequeo de
+  emisor (RFC 9207): un `iss` que no es el del servidor de autorización,
+  carácter por carácter, se rechaza y nada más de esa respuesta se lee ni se
+  muestra, y uno ausente se rechaza cuando el servidor dijo que lo manda.
+- **El token** tiene que ser un token Bearer. Se archiva bajo la dirección del
+  servidor y se presenta a esa dirección y a ninguna otra: no a otro path del
+  mismo host, y no a través de un redirect — con un token en la request, guard
+  no sigue ninguno.
+
+Lo que una entrada puede decir al respecto, todo opcional:
+
+```json
+{"mcpServers": {"crm": {
+  "url": "https://mcp.example.com/mcp",
+  "oauth": {
+    "clientId": "…",
+    "callbackPort": 8080,
+    "scopes": "read write",
+    "authServerMetadataUrl": "https://auth.example.com/.well-known/openid-configuration",
+    "clientMetadataUrl": "https://tools.example.com/aura-guard.json"
+  }
+}}}
+```
+
+`clientId` es un cliente que registraste en el servidor de autorización, con
+`http://localhost:<callbackPort>/callback` como dirección de redirect. `scopes`
+reemplaza lo que pide el servidor. `authServerMetadataUrl` es para un servidor
+de autorización que no publica sus metadatos donde dicen los estándares. Esas
+cuatro son las claves que Claude Code documenta para el mismo objeto;
+`clientMetadataUrl` es propia de este comando. Un client secret nunca se lee
+del archivo: `aura guard login` lo toma de la variable de entorno
+`MCP_CLIENT_SECRET` y lo usa solo para un servidor cuya entrada tiene
+`clientId`.
+
+El grant — el token de acceso, el de refresh, el cliente al que se emitió — se
+guarda en `<data>/mcp-oauth.json`, escrito con modo `0600` como el token del
+propio nodo que está al lado. Es un archivo y no una entrada en el llavero del
+sistema operativo, y no forma parte de `aura backup`. `aura guard logout` lo
+borra aquí y no revoca nada en el servidor de autorización. Un servidor stdio
+no participa de nada de esto: toma sus credenciales del `env` de su entrada,
+como dice la especificación que debe hacerlo.
+
+CI corre todo — el rechazo, el login, una llamada protegida, un token que vence
+y se renueva, el logout — con el mismo script que el resto de esta sección,
+contra un servidor detrás del middleware de token bearer del SDK oficial de Go.
+Ese middleware escribe el `401` y sirve los metadatos, así que lo que guard lee
+ahí es la salida de otro. El servidor de autorización de esa corrida no lo es:
+es un sustituto escrito para la prueba, que exige PKCE, la dirección de
+redirect registrada y el recurso, y aprueba sin nadie presente. **No se probó
+ningún proveedor de identidad real** — ningún servidor MCP alojado, y ninguno
+de los productos que la gente efectivamente usa como servidor de autorización —
+y es ahí donde están las sorpresas de OAuth. Tampoco está hecho: autenticación
+de cliente que no sea un secreto compartido (`private_key_jwt`), tokens que no
+sean Bearer (DPoP), revocar un token al hacer logout, las extensiones de
+autorización de la especificación, y pedir más scope en medio de una llamada
+en lugar de en el próximo login.
+
+Un límite de otro tipo: una llamada gateada mantiene abierta la request del
+agente mientras espera, cosa que algunos agentes van a timeoutear antes de que
+llegue un humano.
 
 ---
 
@@ -3877,9 +4012,9 @@ regresión.
 | Transporte QUIC / WebTransport (QoS de C3, hecha real) | Las tres clases de QoS se vuelven tres primitivas de transporte: `realtime` un datagrama QUIC (o su propio stream si excede el tamaño), `reliable` un stream ordenado, `bulk` un stream por transferencia. Se sirve en el mismo número de puerto que TCP; un peer que no alcanza UDP conserva la ruta WebSocket | Probado contra un cliente QUIC real, no simulado — FIFO en el carril reliable, un frame realtime llegando como datagrama de verdad, fallback por tamaño, `bulk` que no retrasa un envelope terminal, un productor que nunca se bloquea, y un Expertise registrándose por WebTransport en el gateway real (`wtsrv` 78.5%) |
 | Expertises Wasm, sandbox real (Fase 3) | `format: wasm` sobre wazero — `filesystem` (preopen WASI) y `egress_http` (host import `env.http_fetch` propio, allowlist de hostname exacto) ambos aplicados, no declaraciones impresas; alojado dentro del proceso, nunca un OS process aparte | Probado contra guests reales compilados `GOOS=wasip1`, no simulado (`wasmrt` + `gateway` de punta a punta; scoping de permisos probado bajo concurrencia) |
 | CDC de Postgres (Fase 3) | `expertise/postgres-cdc` — replicación lógica (`test_decoding`, sin instalar extensión) se convierte en eventos causales `std/db-change@1`, uno por fila cambiada | Probado contra un `postgres:16` real de Docker, no simulado — INSERT/UPDATE/DELETE, NULL, filtro de tablas |
-| Cliente MCP + frontera con streaming | `internal/mcpcli` — un cliente MCP sobre stdio y Streamable HTTP que le habla 2026-07-28 a un servidor que lo tiene y las revisiones con handshake a uno que no; y `tools/call` del lado servidor responde un event stream, así la salida de un Expertise llega al agente a medida que se produce | Probado — stdio contra un subproceso real (demux concurrente, cancelación, muerte del servidor, un servidor que se muere con la primera pregunta), a qué generación pertenece un servidor rechace como rechace la pregunta, repetición de argumentos en headers, desempaquetado SSE, paginación, y la frontera con streaming de punta a punta (`mcpcli` 87.8%, `mcpsrv` 83.9%, `mcpwire` 100.0%). Las dos fronteras además se corren contra el SDK oficial de Go en CI |
+| Cliente MCP + frontera con streaming | `internal/mcpcli` — un cliente MCP sobre stdio y Streamable HTTP que le habla 2026-07-28 a un servidor que lo tiene y las revisiones con handshake a uno que no; y `tools/call` del lado servidor responde un event stream, así la salida de un Expertise llega al agente a medida que se produce | Probado — stdio contra un subproceso real (demux concurrente, cancelación, muerte del servidor, un servidor que se muere con la primera pregunta), a qué generación pertenece un servidor rechace como rechace la pregunta, repetición de argumentos en headers, desempaquetado SSE, paginación, y la frontera con streaming de punta a punta (`mcpcli` 88.2%, `mcpsrv` 83.9%, `mcpwire` 100.0%). Las dos fronteras además se corren contra el SDK oficial de Go en CI |
 | Gates respondibles | Un gate de aprobación humana levantado por un cliente programático se estaciona en una cola del nodo y se responde desde la UI, `aura approve` o `POST /v1/approvals/{id}`; sin respuesta, se deniega solo | Probado — aprobar, denegar, expiración-deniega-en-vez-de-colgar, doble resolución, y el fallback sin cola que igual rechaza (`approvals` 100%) |
-| `aura guard` (tools MCP detrás del checkpoint) | Los servidores MCP que un agente ya usa se registran como Expertises — `motor` salvo que el operador opte por confiar en `readOnlyHint` — así cada tool call pasa por policy, gate y ledger sin que guard implemente ninguno | Probado de punta a punta contra un gateway y un executor reales: el servidor upstream **no** se llama antes de la aprobación, **sí** después, una denegación nunca lo alcanza, las anotaciones no confiadas igual gatean, y una cadena cancelada termina la llamada en el servidor upstream (`guard` 82.8%) |
+| `aura guard` (tools MCP detrás del checkpoint) | Los servidores MCP que un agente ya usa se registran como Expertises — `motor` salvo que el operador opte por confiar en `readOnlyHint` — así cada tool call pasa por policy, gate y ledger sin que guard implemente ninguno | Probado de punta a punta contra un gateway y un executor reales: el servidor upstream **no** se llama antes de la aprobación, **sí** después, una denegación nunca lo alcanza, las anotaciones no confiadas igual gatean, y una cadena cancelada termina la llamada en el servidor upstream (`guard` 83.6%). Un servidor que pide OAuth: el login, el token en cada request, su renovación, y cada manera en que el flujo se niega a ser engañado, contra un servidor de autorización escrito para los tests (`mcpauth` 88.0%) — y en CI detrás del middleware de token bearer del SDK oficial de Go. No se probó ningún proveedor de identidad real |
 | fsync del log de eventos en la ruta de entrega | `AppendEvent` es una transacción por envelope en la ruta caliente; el `synchronous=FULL` por defecto de SQLite hacía que cada token en streaming pagara un fsync. Ahora `NORMAL` (override con `AURA_SQLITE_SYNCHRONOUS`) | Medido, no afirmado: 82 → 1.584 round-trips de envelope/seg por el gateway y el executor reales, p50 12,0 ms → 0,42 ms en una máquina de desarrollo. El cambio además expuso un bug de frontera latente en la ventana de dedup de ingress, corregido junto con él |
 
 ### Qué significa hoy "streaming y persistente" — y qué no
@@ -3933,7 +4068,7 @@ cae la línea:
 
   | Paquete | Cobertura | | Paquete | Cobertura |
   |---|---|---|---|---|
-  | `config` | 100,0% | | `guard` | 82,8% |
+  | `config` | 100,0% | | `guard` | 83,6% |
   | `mcpwire` | 100,0% | | `seglog` | 82,8% |
   | `otel` | 93,5% | | `hub` | 81,2% |
   | `infer` | 92,3% | | `identity` | 78,3% |
@@ -3941,17 +4076,18 @@ cae la línea:
   | `signing` | 90,4% | | `lease` | 76,6% |
   | `approver` | 90,0% | | `channel` | 76,5% |
   | `sandbox` | 89,7% | | `ledger` | 76,4% |
-  | `executor` | 87,8% | | `registry` | 70,6% |
-  | `mcpcli` | 87,8% | | `gateway` | 63,9% |
-  | `a2a` | 86,8% | | `projection` | 58,6% |
-  | `fed` | 86,4% | | `grammar` | 52,3% |
-  | `wasmrt` | 86,3% | | `store` | 50,6% |
-  | `broker` | 85,9% | | `cmd/aura` | 21,5% |
-  | `mcpsrv` | 83,9% | | `demo` | 18,6% |
+  | `mcpcli` | 88,2% | | `registry` | 70,6% |
+  | `mcpauth` | 88,0% | | `gateway` | 63,9% |
+  | `executor` | 87,5% | | `projection` | 58,6% |
+  | `a2a` | 86,8% | | `grammar` | 52,3% |
+  | `fed` | 86,4% | | `store` | 50,6% |
+  | `wasmrt` | 86,3% | | `cmd/aura` | 20,8% |
+  | `broker` | 85,9% | | `demo` | 18,6% |
+  | `mcpsrv` | 83,9% | |  |  |
 
-  `internal/` está en **65,0%** y el módulo entero en **54,4%**. Tres paquetes
+  `internal/` está en **66,4%** y el módulo entero en **55,5%**. Tres paquetes
   empujan las dos cifras hacia abajo, cada uno por su razón. `cmd/aura` es la
-  CLI — unas 8.700 líneas al 21,5% — que se prueba levantando nodos de verdad y
+  CLI — unas 9.000 líneas al 20,8% — que se prueba levantando nodos de verdad y
   no con tests unitarios; la lógica central de `aura verify` es la excepción,
   probada directamente (ver [Modelo de seguridad](#modelo-de-seguridad)).
   `demo` es el código detrás de `aura demo`, que CI corre entero y sin pantalla

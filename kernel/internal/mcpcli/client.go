@@ -171,6 +171,24 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("mcp server returned %d: %s", e.Status, e.Body)
 }
 
+// Authorizer supplies the bearer token a protected server asks for.
+//
+// It is an interface, and lives here rather than with the OAuth code that
+// implements it, because this client's part in authorization is small and
+// fixed: present what it is given, on every request, and say so when the
+// server will not take it. Where a token comes from is not its business.
+type Authorizer interface {
+	// Token is the token to present now. Empty means there is none, and the
+	// request goes without.
+	Token(ctx context.Context) (string, error)
+	// Refused is told that the server answered 401 or 403 to a request made
+	// with the token used (empty if none was sent), and what its challenge
+	// said. retry reports that a different token is now in hand, so the request
+	// is worth sending once more. An error replaces the server's refusal as
+	// what the caller is told.
+	Refused(ctx context.Context, status int, challenge []string, used string) (retry bool, err error)
+}
+
 // errServerGone is a stdio server that is no longer there to answer.
 var errServerGone = errors.New("mcp server has exited")
 
@@ -345,7 +363,14 @@ func DialStdio(ctx context.Context, command string, args []string, env []string)
 
 // DialHTTP connects to an MCP server over Streamable HTTP.
 func DialHTTP(ctx context.Context, url string, header http.Header) (*Client, error) {
-	t := &httpTransport{url: url, header: header.Clone(), hc: &http.Client{Timeout: 120 * time.Second}}
+	return DialHTTPAuth(ctx, url, header, nil)
+}
+
+// DialHTTPAuth is DialHTTP for a server that may want a bearer token. auth may
+// be nil.
+func DialHTTPAuth(ctx context.Context, url string, header http.Header, auth Authorizer) (*Client, error) {
+	t := &httpTransport{url: url, header: header.Clone(), auth: auth,
+		hc: &http.Client{Timeout: 120 * time.Second, CheckRedirect: checkRedirect}}
 	c := &Client{tr: t}
 	if err := c.open(ctx); err != nil {
 		return nil, err
@@ -869,6 +894,8 @@ type httpTransport struct {
 	url    string
 	header http.Header
 	hc     *http.Client
+	// auth supplies a bearer token, when the server is one that wants it.
+	auth Authorizer
 
 	// session is the id a legacy server handed out with its handshake, to be
 	// presented on everything after it. The modern revision has no such thing.
@@ -876,13 +903,54 @@ type httpTransport struct {
 	session string
 }
 
-func (t *httpTransport) request(ctx context.Context, f frame) (*http.Request, error) {
+// carriesToken marks a request that presents a token from the Authorizer.
+type carriesToken struct{}
+
+// checkRedirect follows a redirect as any client would — unless the request
+// carries a token. A token was issued for one address; a redirect is the server
+// at that address, or something answering in its place, naming another. The
+// response is handed back as it is, and reported.
+func checkRedirect(_ *http.Request, via []*http.Request) error {
+	if via[0].Context().Value(carriesToken{}) != nil {
+		return http.ErrUseLastResponse
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
+}
+
+// authorize puts the Authorizer's token on a request and returns the request
+// to send, with the token it carries.
+func (t *httpTransport) authorize(req *http.Request) (*http.Request, string, error) {
+	if t.auth == nil {
+		return req, "", nil
+	}
+	token, err := t.auth.Token(req.Context())
+	if err != nil {
+		return nil, "", fmt.Errorf("no token to present to the mcp server: %w", err)
+	}
+	if token == "" {
+		return req, "", nil
+	}
+	// In the header, on every request, and never in the address.
+	req.Header.Set("Authorization", "Bearer "+token)
+	return req.WithContext(context.WithValue(req.Context(), carriesToken{}, true)), token, nil
+}
+
+// request builds the POST for a frame. The second result is the token it
+// carries, if any.
+func (t *httpTransport) request(ctx context.Context, f frame) (*http.Request, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(f.body))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	for k, v := range t.header {
 		req.Header[k] = v
+	}
+	req, token, err := t.authorize(req)
+	if err != nil {
+		return nil, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	// Both forms are accepted because Streamable HTTP lets the server pick.
@@ -901,7 +969,7 @@ func (t *httpTransport) request(ctx context.Context, f frame) (*http.Request, er
 		for _, m := range f.mirrors {
 			req.Header.Set(mcpwire.HeaderParamPrefix+m.header, mcpwire.EncodeHeaderValue(m.value))
 		}
-		return req, nil
+		return req, token, nil
 	}
 	t.mu.Lock()
 	session := t.session
@@ -909,14 +977,40 @@ func (t *httpTransport) request(ctx context.Context, f frame) (*http.Request, er
 	if session != "" {
 		req.Header.Set(mcpwire.HeaderSession, session)
 	}
-	return req, nil
+	return req, token, nil
 }
 
+// roundTrip sends a request, and sends it once more if the server refused the
+// token and the Authorizer has since got another. Once: a server that refuses
+// a token it was just issued is not going to be argued round.
 func (t *httpTransport) roundTrip(ctx context.Context, f frame) (reply, error) {
-	req, err := t.request(ctx, f)
-	if err != nil {
-		return reply{}, err
+	rep, used, err := t.once(ctx, f)
+	var refused *HTTPError
+	if t.auth == nil || !errors.As(err, &refused) ||
+		(refused.Status != http.StatusUnauthorized && refused.Status != http.StatusForbidden) {
+		return rep, err
 	}
+	retry, authErr := t.auth.Refused(ctx, refused.Status, refused.Challenge, used)
+	if authErr != nil {
+		return reply{}, fmt.Errorf("%w (the server answered %d)", authErr, refused.Status)
+	}
+	if !retry {
+		return rep, err
+	}
+	rep, _, err = t.once(ctx, f)
+	return rep, err
+}
+
+func (t *httpTransport) once(ctx context.Context, f frame) (reply, string, error) {
+	req, used, err := t.request(ctx, f)
+	if err != nil {
+		return reply{}, "", err
+	}
+	rep, err := t.exchange(ctx, f, req)
+	return rep, used, err
+}
+
+func (t *httpTransport) exchange(ctx context.Context, f frame, req *http.Request) (reply, error) {
 	resp, err := t.hc.Do(req)
 	if err != nil {
 		t.abandoned(ctx, f)
@@ -927,6 +1021,11 @@ func (t *httpTransport) roundTrip(ctx context.Context, f frame) (reply, error) {
 	if err != nil {
 		t.abandoned(ctx, f)
 		return reply{}, err
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return reply{}, &HTTPError{Status: resp.StatusCode,
+			Body: "a redirect to " + resp.Header.Get("Location") +
+				", not followed: a token is presented to the address it was issued for and to no other"}
 	}
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		unwrapped, err := sseData(raw)
@@ -940,17 +1039,21 @@ func (t *httpTransport) roundTrip(ctx context.Context, f frame) (reply, error) {
 	if resp.StatusCode >= 400 {
 		// A refusal with a JSON-RPC error in it is the server speaking, and
 		// the error is passed on as one. Without it, the status is all there
-		// is.
+		// is. The exception is a refusal about credentials — a 401, or a 403
+		// that carries a challenge: that is said in HTTP whatever the body
+		// holds, and the challenge is the part that matters.
+		challenge := resp.Header.Values("WWW-Authenticate")
+		aboutCredentials := resp.StatusCode == http.StatusUnauthorized ||
+			(resp.StatusCode == http.StatusForbidden && len(challenge) > 0)
 		var probe rpcResponse
-		if json.Unmarshal(raw, &probe) == nil && probe.Error != nil {
+		if !aboutCredentials && json.Unmarshal(raw, &probe) == nil && probe.Error != nil {
 			return reply{body: raw, status: resp.StatusCode}, nil
 		}
 		body := strings.TrimSpace(string(raw))
 		if len(body) > 512 {
 			body = body[:512] + "…"
 		}
-		return reply{}, &HTTPError{Status: resp.StatusCode, Body: body,
-			Challenge: resp.Header.Values("WWW-Authenticate")}
+		return reply{}, &HTTPError{Status: resp.StatusCode, Body: body, Challenge: challenge}
 	}
 	if f.method == mcpwire.MethodInitialize {
 		if id := resp.Header.Get(mcpwire.HeaderSession); id != "" {
@@ -997,7 +1100,7 @@ var notifyTimeout = 10 * time.Second
 func (t *httpTransport) notify(ctx context.Context, f frame) error {
 	ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
 	defer cancel()
-	req, err := t.request(ctx, f)
+	req, _, err := t.request(ctx, f)
 	if err != nil {
 		return err
 	}
@@ -1027,6 +1130,9 @@ func (t *httpTransport) Close() error {
 	}
 	for k, v := range t.header {
 		req.Header[k] = v
+	}
+	if authorized, _, err := t.authorize(req); err == nil {
+		req = authorized
 	}
 	req.Header.Set(mcpwire.HeaderSession, session)
 	if resp, err := t.hc.Do(req); err == nil {

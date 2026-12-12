@@ -28,6 +28,13 @@ It checks:
   - when the official client walks away from a call, the official server
     behind the tool is told to stop — by the dropped connection or by a
     cancellation notice, whichever that server's transport and revision use;
+  - a server behind the official SDK's bearer-token door is said to want
+    authorization; `aura guard login` gets from its refusal to a token it
+    accepts; a guard started afterwards presents that token, and renews it
+    when it runs out. The door and its metadata are the SDK's. The
+    authorization server is a stand-in written for this check — it enforces
+    PKCE, the registered redirect address and the resource, and approves with
+    nobody there — so this says nothing about any real identity provider;
   - a wrong token is refused before any of that.
 
     python scripts/mcp_interop_check.py ./kernel/aura ./scripts/mcp_interop/mcp_interop [--port 9389]
@@ -94,7 +101,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("binary", help="the aura binary")
     ap.add_argument("interop", help="the built scripts/mcp_interop binary")
-    ap.add_argument("--port", type=int, default=9389, help="the node's port; the next three are used too")
+    ap.add_argument("--port", type=int, default=9389, help="the node's port; the next four are used too")
     args = ap.parse_args()
 
     aura = str(Path(args.binary).resolve())
@@ -315,6 +322,127 @@ def main() -> int:
             check(f"{name}: the server behind the tool is told to stop, by {how}",
                   before >= 0 and bool(c.get("error")) and took < 10 and told,
                   f"stopped before={before} after={stopped(name)} took={took:.1f}s call={json.dumps(c)[:200]}")
+
+        # ── a server that asks for OAuth ─────────────────────────────
+        # The door is the official SDK's: its middleware writes the refusal and
+        # serves the protected resource metadata. The authorization server
+        # behind it is a stand-in (scripts/mcp_interop/protected.go) that
+        # enforces what a real one does and approves without a person.
+        print("\nA server that asks for OAuth, behind the official SDK's bearer-token door")
+        pbase = f"http://127.0.0.1:{port + 4}"
+        procs.append(subprocess.Popen(
+            [interop, "serve-protected", "--era", "modern", "--addr", f"127.0.0.1:{port + 4}"],
+            stdout=open(os.path.join(logs, "protected.log"), "w"), stderr=subprocess.STDOUT))
+        wait("the protected server", lambda: http("GET", pbase + "/ready")[0] == 200)
+        pconfig = os.path.join(data, "protected.json")
+        Path(pconfig).write_text(json.dumps({"mcpServers": {"protected": {"url": pbase + "/mcp"}}}), encoding="utf-8")
+        guard_env = dict(os.environ, AURA_TOKEN=token)
+
+        def dry_run() -> tuple[int, str]:
+            r = subprocess.run(
+                [aura, "guard", "--config", pconfig, "--port", str(port), "--data", data, "--dry-run"],
+                env=guard_env, capture_output=True, text=True, timeout=60)
+            return r.returncode, r.stdout + r.stderr
+
+        def tally() -> dict:
+            code, raw = http("GET", pbase + "/as/stats")
+            return json.loads(raw) if code == 200 else {}
+
+        code, out = dry_run()
+        check("before anyone logs in, guard says the server wants authorization, and the command that gives it",
+              code != 0 and "upstream wants authorization" in out and "unreachable" not in out
+              and f"aura guard login --config {pconfig} --server protected" in out, out[-700:])
+
+        login = subprocess.Popen(
+            [aura, "guard", "login", "--config", pconfig, "--server", "protected", "--data", data,
+             "--no-browser", "--wait", "60s"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        said_login, address = "", None
+        for line in login.stdout:  # ends by itself if login gives up first
+            said_login += line
+            found = re.search(r"(http://127\.0\.0\.1:\d+/as/authorize\?\S+)", line)
+            if found:
+                address = found.group(1)
+                break
+        check("aura guard login finds the authorization server from the refusal and prints where to authorize",
+              bool(address), said_login[-700:])
+        page = ""
+        if address:
+            # The browser: the authorization server approves and redirects to
+            # the address login is listening on.
+            try:
+                with urllib.request.urlopen(address, timeout=20) as r:
+                    page = r.read().decode("utf-8", "replace")
+            except OSError as e:
+                page = f"the browser step failed: {e}"
+        said_login += login.stdout.read()
+        try:
+            login.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            login.kill()
+        check("the redirect back from the authorization server is accepted", "Authorized" in page, page[:300])
+        check("login ends with a token the official server accepts, and says so",
+              login.returncode == 0
+              and f"the server accepted the token and listed {len(TOOLS)} tool(s)" in said_login,
+              said_login[-900:])
+        seen_by_as = tally()
+        check("it registered itself once, as a native client",
+              seen_by_as.get("registrations") == 1 and seen_by_as.get("application_types") == ["native"],
+              json.dumps(seen_by_as))
+        check("it named the server as the resource, at the authorization endpoint and at the token endpoint",
+              seen_by_as.get("authorize_resources") == [pbase + "/mcp"]
+              and seen_by_as.get("token_resources") == [pbase + "/mcp"], json.dumps(seen_by_as))
+        check("it asked for the scope the refusal named, and for a refresh token where one is offered",
+              seen_by_as.get("authorize_scopes") == ["notes:read offline_access"], json.dumps(seen_by_as))
+        check("the authorization server had nothing to refuse", not seen_by_as.get("refused"),
+              json.dumps(seen_by_as.get("refused")))
+        kept = Path(data) / "mcp-oauth.json"
+        check("the grant is kept in the data directory, readable by its owner only",
+              kept.exists() and (os.name == "nt" or (kept.stat().st_mode & 0o777) == 0o600),
+              oct(kept.stat().st_mode) if kept.exists() else "no file")
+
+        guard2_log = os.path.join(logs, "guard-protected.log")
+        guard2 = subprocess.Popen(
+            [aura, "guard", "--config", pconfig, "--port", str(port), "--data", data, "--trust-annotations"],
+            env=guard_env, stdout=open(guard2_log, "w"), stderr=subprocess.STDOUT)
+        procs.append(guard2)
+        pcaps = {f"{'motor' if tool == 'write_note' else 'sensorial'}.mcp.protected.{tool}" for tool in TOOLS}
+        try:
+            wait("guard to register the protected server's tools", lambda: pcaps <= registered(), limit=60)
+        except SystemExit:
+            pass
+        check("a guard started after the login registers the protected server's tools",
+              pcaps <= registered(), Path(guard2_log).read_text(encoding="utf-8", errors="replace")[-900:])
+
+        def where_protected() -> dict:
+            rep = client(MODERN, [{"tool": "sensorial_mcp_protected_where", "args": {"body": {"region": "eu-west1"}}}], token)
+            return reply_of((rep.get("calls") or [{}])[0]).get("body") or {}
+
+        seen = where_protected()
+        check("a call reaches the protected server through the gate, carrying the token",
+              seen.get("protocol") == MODERN and seen.get("region") == "eu-west1"
+              and seen.get("region_header") == "eu-west1", json.dumps(seen))
+
+        http("POST", pbase + "/as/expire")
+        seen = where_protected()
+        seen_by_as = tally()
+        check("when the token runs out, the official door refuses it, guard renews it, and the call still works",
+              seen.get("region") == "eu-west1" and seen_by_as.get("refreshes") == 1
+              and seen_by_as.get("token_resources", [""])[-1] == pbase + "/mcp" and not seen_by_as.get("refused"),
+              json.dumps([seen, seen_by_as]))
+
+        guard2.send_signal(signal.SIGTERM)
+        try:
+            guard2.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            guard2.kill()
+        r = subprocess.run(
+            [aura, "guard", "logout", "--config", pconfig, "--server", "protected", "--data", data],
+            capture_output=True, text=True, timeout=30)
+        code, out = dry_run()
+        check("after aura guard logout, the server is back to wanting authorization",
+              r.returncode == 0 and "grant forgotten" in r.stdout
+              and code != 0 and "upstream wants authorization" in out, (r.stdout + r.stderr + out)[-700:])
 
         # ── and none of it without the node's token ──────────────────
         print("\nWithout the node's token")

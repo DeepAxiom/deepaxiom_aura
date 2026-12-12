@@ -272,7 +272,8 @@ aura guard --config claude_desktop_config.json
 ```
 
 Se sostiene exactamente hasta donde llegue tu control sobre la configuración
-del agente; no hay imposición en red. [Detalles](GUIDE-ES.md#proteger-las-tools-de-un-agente).
+del agente; no hay imposición en red. Un servidor que pide OAuth se autoriza
+una vez, con `aura guard login`. [Detalles](GUIDE-ES.md#proteger-las-tools-de-un-agente).
 
 ---
 

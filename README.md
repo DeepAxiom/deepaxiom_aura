@@ -262,7 +262,8 @@ aura guard --config claude_desktop_config.json
 ```
 
 It holds exactly as far as your control over the agent's configuration does;
-there is no network enforcement. [Details](GUIDE.md#guarding-an-agents-tools).
+there is no network enforcement. A server that asks for OAuth is authorized
+once, with `aura guard login`. [Details](GUIDE.md#guarding-an-agents-tools).
 
 ---
 

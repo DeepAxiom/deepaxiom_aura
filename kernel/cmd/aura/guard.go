@@ -27,9 +27,21 @@ import (
 
 	"aura/kernel/internal/approvals"
 	"aura/kernel/internal/guard"
+	"aura/kernel/internal/mcpauth"
 )
 
 func cmdGuard(args []string) {
+	// The two subcommands are for servers that ask for OAuth; see guardlogin.go.
+	if len(args) > 0 {
+		switch args[0] {
+		case "login":
+			cmdGuardLogin(args[1:])
+			return
+		case "logout":
+			cmdGuardLogout(args[1:])
+			return
+		}
+	}
 	fs := flag.NewFlagSet("guard", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "path to an mcpServers JSON document (required)")
 	port := fs.Int("port", 9080, "kernel port")
@@ -38,7 +50,8 @@ func cmdGuard(args []string) {
 		"believe a server's readOnlyHint and leave those tools ungated")
 	standalone := fs.Bool("standalone", false,
 		"run an embedded kernel instead of connecting to one (default when no node answers)")
-	data := fs.String("data", defaultDataDir(), "data directory for the embedded kernel")
+	data := fs.String("data", defaultDataDir(),
+		"data directory: the embedded kernel's, and where `aura guard login` keeps its grants")
 	policyPath := fs.String("policy", "", "authorization policy for the embedded kernel")
 	_ = parseWithOperands(fs, args, 1)
 
@@ -47,9 +60,12 @@ func cmdGuard(args []string) {
 		path = fs.Args()[0]
 	}
 	if path == "" {
-		fatal(fmt.Errorf("usage: aura guard --config <mcp-servers.json> [--port 9080] [--dry-run]\n\n" +
+		fatal(fmt.Errorf("usage: aura guard --config <mcp-servers.json> [--port 9080] [--dry-run]\n" +
+			"       aura guard login  --config <mcp-servers.json> [--server <name>]\n" +
+			"       aura guard logout --config <mcp-servers.json> [--server <name>]\n\n" +
 			"The config is the same \"mcpServers\" document Claude Desktop, Cursor and\n" +
-			"the rest already write — point this at the file you have."))
+			"the rest already write — point this at the file you have. `login` is for\n" +
+			"the HTTP servers in it that ask for OAuth, and is done once."))
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -113,6 +129,14 @@ func cmdGuard(args []string) {
 		BaseURL: baseURL, Token: token,
 		Log:              slog.New(slog.NewTextHandler(os.Stdout, nil)),
 		TrustAnnotations: *trust, DryRun: *dryRun,
+		Tokens: mcpauth.Open(*data),
+		LoginHint: func(server string) string {
+			hint := fmt.Sprintf("aura guard login --config %s --server %s", path, server)
+			if *data != defaultDataDir() {
+				hint += " --data " + *data
+			}
+			return hint
+		},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

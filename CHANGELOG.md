@@ -25,6 +25,12 @@ On `main`, in no tagged release yet.
   see before is one request it does not know, ahead of its handshake; a stdio
   server that exits on that, or says nothing for five seconds, is started again
   and given the handshake first.
+- **A `401` from a server behind `aura guard` is always reported as a `401`.**
+  A server that refuses credentials and puts a JSON-RPC error in the body used
+  to be read as a legacy server answering in protocol, and was sent a handshake
+  it refused again. It is now reported once, as the refusal it is, with the
+  challenge it carried. The log line for such a server changed with it: `guard:
+  upstream wants authorization` where it used to say `upstream unreachable`.
 
 ### Added
 
@@ -43,9 +49,23 @@ On `main`, in no tagged release yet.
   `notifications/cancelled`, or both, as that server's transport and revision
   use. Before, the kernel dropped the abandoned answer and the server kept
   working.
+- **`aura guard login`, for servers that ask for OAuth.** An MCP server may
+  answer `401` and expect a token from its authorization server. `aura guard
+  login --config <file>` does what the MCP 2026-07-28 authorization
+  specification asks of a client — finds the authorization server from the
+  server's protected resource metadata, gets a client id (one you configured, a
+  client metadata document, or dynamic registration), and runs the
+  authorization code flow with PKCE in your browser — and keeps the grant in
+  the data directory. `aura guard` then presents the token on every request to
+  that server, renews it before it expires and when the server refuses it, and
+  says in its log when only a person can fix it. `aura guard logout` forgets
+  the grant. An entry may carry an `oauth` object (`clientId`, `callbackPort`,
+  `scopes`, `authServerMetadataUrl`, `clientMetadataUrl`); a client secret is
+  read from `MCP_CLIENT_SECRET`, never from the file.
 - **A check against the official SDK.** `scripts/mcp_interop_check.py` puts
   servers and a client built on the official Go SDK on both sides of a real
-  node, and CI runs it.
+  node, and CI runs it. The login above is part of it: the protected server's
+  refusal and metadata come from that SDK's bearer-token middleware.
 
 ### Changed
 
@@ -54,6 +74,9 @@ On `main`, in no tagged release yet.
 - `/mcp` answers malformed JSON with `400`, and a method other than `POST` with
   an `Allow` header beside its `405`.
 - `tools/list` is in the same order every time.
+- `aura guard` does not follow a redirect on a request that carries an OAuth
+  token: the token was issued for one address. A request without one is
+  redirected as before.
 - The coverage table in the guide was re-measured in one run; most of its
   figures had drifted.
 
@@ -63,8 +86,22 @@ On `main`, in no tagged release yet.
   returned as an `input_required` result, and a tool behind `aura guard` that
   returns one — an elicitation, a sampling request — fails with an error that
   says so.
-- `aura guard` does not run an OAuth flow. A server that wants one is logged as
-  unreachable; a static token in the config's `headers` works.
+- **No real identity provider has been tried with `aura guard login`.** The
+  authorization server in every test, and in CI, is a stand-in written for the
+  purpose: it enforces PKCE, the registered redirect address and the resource,
+  and approves with nobody there. The protected server in CI is the official
+  SDK's. Nothing here has met a hosted MCP server or any authorization server
+  product.
+- Of the OAuth flow itself: a client authenticates with a shared secret or not
+  at all (no `private_key_jwt`); only Bearer tokens (no DPoP); a token is not
+  revoked on logout; the specification's authorization extensions are not
+  implemented; more scope is asked for at the next login, not in the middle of
+  a call. Tokens are kept in a `0600` file in the data directory, not in the
+  operating system's keychain, and are not part of `aura backup`.
+- A server `aura guard` could not connect to when it started — one nobody had
+  logged in to yet, for instance — is not dialled again. Start guard again.
+- The node's own `/mcp` is not an OAuth protected resource: access to it is the
+  node's bearer token, as before.
 - A legacy client's `notifications/cancelled` is accepted and ignored.
 - The other side of every check is the official Go SDK, v1.9.1. No other
   implementation, and no hosted MCP server, has been tried.

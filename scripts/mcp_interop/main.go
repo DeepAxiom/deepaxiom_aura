@@ -4,16 +4,18 @@
 // The kernel's tests exercise its MCP client and its MCP server against fakes
 // written from the same reading of the specification as the code under test.
 // That proves the two halves of this repository agree with each other, which is
-// the cheap half. This program is somebody else's implementation, in three
+// the cheap half. This program is somebody else's implementation, in four
 // roles:
 //
-//	mcp_interop serve-http  --addr 127.0.0.1:9401 --era modern|legacy|both
-//	mcp_interop serve-stdio --era modern|legacy|both
+//	mcp_interop serve-http      --addr 127.0.0.1:9401 --era modern|legacy|both
+//	mcp_interop serve-stdio     --era modern|legacy|both
+//	mcp_interop serve-protected --addr 127.0.0.1:9405 --era modern|legacy
 //	mcp_interop client --url http://localhost:9080/mcp --version 2026-07-28 --calls '[…]'
 //
-// The two servers are what `aura guard` is pointed at; the client is what talks
-// to a node's /mcp. scripts/mcp_interop_check.py drives all three against a
-// real node and says what it saw.
+// The servers are what `aura guard` is pointed at — the protected one asks for
+// OAuth first (see protected.go for which half of that is the SDK's) — and the
+// client is what talks to a node's /mcp. scripts/mcp_interop_check.py drives
+// all of them against a real node and says what it saw.
 //
 // It has its own go.mod on purpose: the kernel does not use this SDK, and a
 // test fixture is no reason for its dependency set to grow.
@@ -49,6 +51,8 @@ func main() {
 		serveHTTP(os.Args[2:])
 	case "serve-stdio":
 		serveStdio(os.Args[2:])
+	case "serve-protected":
+		serveProtected(os.Args[2:])
 	case "client":
 		runClient(os.Args[2:])
 	default:
@@ -57,7 +61,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: mcp_interop serve-http|serve-stdio|client [flags]")
+	fmt.Fprintln(os.Stderr, "usage: mcp_interop serve-http|serve-stdio|serve-protected|client [flags]")
 	os.Exit(2)
 }
 
