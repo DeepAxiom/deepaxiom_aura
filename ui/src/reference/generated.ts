@@ -201,6 +201,11 @@ export const COMMANDS: CommandGroup[] = [
         "options": []
       },
       {
+        "syntax": "aura connect --ros ws://host:9090 [--name x] [--only \"/arm/*\"] [--action /name=pkg/action/Type] [--ask-action-types] [--header \"K: V\"]",
+        "purpose": "Read a robot's ROS 2 graph through rosbridge and project its topics, services and actions as Expertises. See A robot.",
+        "options": []
+      },
+      {
         "syntax": "aura observe --target <url> [--port 8080] [--out observed.jsonl]",
         "purpose": "Proxy a running system and record the shape of its traffic.",
         "options": []

@@ -15,9 +15,10 @@ and no external database, which is the only shape that works on a machine that
 may have no network.
 
 **What it is today, precisely.** The decision layer, with the evidence built
-in. It has not yet driven a physical robot in anything this repository tests,
-and it has no bridge to a robot's middleware; [the roadmap](ROADMAP.md) starts
-with those. What exists is the part that is hard to add later:
+in. It has not yet driven a physical robot in anything this repository tests.
+Its bridge to a robot's middleware, ROS 2 through rosbridge, has been run only
+against a simulated turtle; [the roadmap](ROADMAP.md) starts with what is
+left. What exists is the part that is hard to add later:
 
 - **The connection, not the run, is the unit of work.** A sensor does not
   finish. Messages are envelopes on a typed, ordered, causal, back-pressured
@@ -178,7 +179,7 @@ maturity. An honest map of where it fits:
 
 | If you need | Use | Where AURA stands |
 |---|---|---|
-| Sensors, actuators, control loops, transforms | **ROS 2** and the robot's own controllers | Not a replacement and not a competitor: that is the layer underneath. AURA has no bridge to it yet — that is the [first item on the roadmap](ROADMAP.md#the-robot-itself) — and it will never run the servo loop. |
+| Sensors, actuators, control loops, transforms | **ROS 2** and the robot's own controllers | Not a replacement and not a competitor: that is the layer underneath. AURA reaches it through rosbridge ([`aura connect --ros`](#a-robot-ros-2-through-rosbridge), run against a simulated turtle only), and it will never run the servo loop. |
 | A hard-real-time executive | **An RTOS, a real-time Linux kernel, the controller firmware** | Not this. A Go process routing envelopes is the right tier for a decision and the wrong one for a 1 kHz loop. |
 | Serving one model as fast as possible | **llama.cpp server, vLLM, Triton, TensorRT** | Uses them rather than replacing them: an Expertise is a client of whatever serves the weights, and since 0.4 every first-party one can share a single server. What AURA adds is which model, attested, under whose policy. |
 | Real-time voice agents in production | **LiveKit Agents, Pipecat** | Much less maturity. Speech here is batch recognition decoded repeatedly; the incremental mode is opt-in and did not reduce latency when measured. |
@@ -256,7 +257,8 @@ it is going; the second is where it already runs.
 - **The decision layer of a robot.** Perception as `sensorial` Expertise, the
   models that decide as `cognitive`, every command to an actuator as `motor` —
   gated by policy, sealed with the model and the frame that argued for it.
-  *Needs the middleware bridge, which is not built.*
+  *The bridge exists and has run against a simulated turtle only. Sealing
+  the frame a decision was made on is not built.*
 - **A supervised machine.** A person approves a class of action from a phone;
   their signature, over what they were shown, is in the ledger entry. Works
   today for any effect a node can gate.
@@ -655,6 +657,7 @@ Flags must precede the positional message — `aura chat --graph echo "test"`, n
 | Command | Purpose |
 |---|---|
 | `aura connect --openapi <url\|file> [--name x] [--base-url y] [--header "K: V"]` | Introspect an API and project its operations as Expertises. |
+| `aura connect --ros ws://host:9090 [--name x] [--only "/arm/*"] [--action /name=pkg/action/Type] [--ask-action-types] [--header "K: V"]` | Read a robot's ROS 2 graph through rosbridge and project its topics, services and actions as Expertises. See [A robot](#a-robot-ros-2-through-rosbridge). |
 | `aura observe --target <url> [--port 8080] [--out observed.jsonl]` | Proxy a running system and record the shape of its traffic. |
 | `aura generate connector --from <recording> --name <name> [--base-url y]` | Turn a recording into a connector spec, for review. |
 | `aura projections [--port 9080]` | List projections and each operation's mode. |
@@ -1536,6 +1539,138 @@ narrows it to specific `schema.table`s; the default is every table in the
 database. The DSN is read from `PG_CDC_DSN`, not a `config` field — `config`
 values are readable over `GET /v1/skills/config`, and a connection string
 carries a password.
+
+### A robot: ROS 2 through rosbridge
+
+A robot's software already speaks ROS 2, and most ROS 2 robots can run
+[rosbridge](https://github.com/RobotWebTools/rosbridge_suite), which puts the
+graph behind one WebSocket. `aura connect --ros` reads the graph through it and
+projects it the way `--openapi` projects an API. This is the real output, from
+CI, against turtlesim:
+
+```text
+$ aura connect --ros ws://127.0.0.1:9090 --name turtle
+robot "turtle" projected from ws://127.0.0.1:9090: 12 operations
+
+  ● live     SUB   /turtle1/cmd_vel                   geometry_msgs/msg/Twist
+  ○ disabled PUB   /turtle1/cmd_vel                   geometry_msgs/msg/Twist
+  ● live     SUB   /turtle1/color_sensor              turtlesim/msg/Color
+  ● live     SUB   /turtle1/pose                      turtlesim/msg/Pose
+  ○ disabled CALL  /clear                             std_srvs/srv/Empty
+  ○ disabled CALL  /kill                              turtlesim/srv/Kill
+  ○ disabled CALL  /reset                             std_srvs/srv/Empty
+  ○ disabled CALL  /spawn                             turtlesim/srv/Spawn
+  ○ disabled CALL  /turtle1/set_pen                   turtlesim/srv/SetPen
+  ○ disabled CALL  /turtle1/teleport_absolute         turtlesim/srv/TeleportAbsolute
+  ○ disabled CALL  /turtle1/teleport_relative         turtlesim/srv/TeleportRelative
+  ○ disabled GOAL  /turtle1/rotate_absolute           ?  type unknown: --action /turtle1/rotate_absolute=<pkg/action/Type>
+
+  9 that act on the robot are off. Turn one on, first without sending anything:
+    aura promote turtle <op> --mode dry-run
+  details: aura projections
+```
+
+| In the graph | Operation | Capability | Starts |
+|---|---|---|---|
+| A topic with a type | `SUB`, read it | `sensorial.ros.<robot>.read.<name>` | live |
+| A topic some node other than the bridge subscribes to | `PUB`, publish to it | `motor.ros.<robot>.publish.<name>` | disabled |
+| A service | `CALL` | `motor.ros.<robot>.call.<name>` | disabled |
+| An action | `GOAL`, send a goal and stay with it | `motor.ros.<robot>.goal.<name>` | disabled |
+
+Every service is `motor`. ROS does not say which services only look, and
+`/reset` reads like a query. A topic nobody listens to gets no `PUB`: the pose
+above is published by turtlesim and read by nobody else, so there is nothing to
+send it to.
+
+Left out unless you ask for them: the bridge's own names (`/rosapi/*`,
+`/client_count`, `/connected_clients`), and what every ROS 2 node carries
+whatever it does, which is `/rosout`, `/parameter_events` and each node's
+parameter and type-description services. A five-node robot would otherwise show
+forty operations that are not what it is for, and `set_parameters` is real
+power over a node. `--only` narrows the projection to names that match a
+pattern (`*` is any run of characters, slashes included, so `--only "/arm/*"`
+means the arm). A pattern that names something left out gets it.
+
+**Action types are named by you.** rosbridge learns an action's type by asking
+rosapi, and on ROS 2 Jazzy that one question (`/rosapi/action_type`) crashes
+rosapi. Every rosapi service is then gone until the bridge restarts. This was
+seen on the real robot, not read anywhere. So by default the types are not
+asked: an action shows up with `?`, and promoting it is refused with `409`,
+naming the flag that fixes it:
+
+```text
+aura connect --ros ws://127.0.0.1:9090 --name turtle \
+    --action /turtle1/rotate_absolute=turtlesim/action/RotateAbsolute
+```
+
+`--ask-action-types` asks rosapi anyway, for a release where it works.
+Connecting again keeps every mode you set, for each operation whose name, kind
+and type are unchanged.
+
+**Calling them** uses the same `std/api-request@1` as any projection: the
+message goes in `body`, options in `query`.
+
+| Operation | Options in `query` | What comes back |
+|---|---|---|
+| `SUB` | `count` (default 1; 0 is until cancelled), `throttle_ms`, `timeout_ms` (default 5000 for one message) | `{ok, body: <message>}` for each message, then `{done}` when `count` is not 1 |
+| `PUB` | none | `{ok, body: {sent: true}}` |
+| `CALL` | none, and the request's deadline goes to the bridge as its timeout | `{ok, body: <response>}`, or `ok: false` with the service's own sentence |
+| `GOAL` | `feedback_ms`, at most one feedback that often | `{ok, body: {status: "executing", feedback}}` as it runs, then `{ok, body: {status, result}}` |
+
+A goal is `ok` only if it succeeded. One that was aborted or cancelled comes
+back `ok: false` with the status the action server gave (`the goal ended
+aborted`).
+
+**What the bridge does not check, the projection does.** rosbridge never
+answers a publish. A message that does not fit its type is dropped, and the
+only trace is a line in the bridge's own log. A number too large for its field
+wraps instead: 300 sent to a `uint8` arrives as 44. So each message is checked
+against the type before it is sent, using the type's definition read from the
+robot at connect time: no unknown fields, no `null`, a number where a number
+goes, an integer within its type's range and without a decimal point, a
+fixed-length array of its length, base64 only where the field takes it. One
+that fails is not sent, and says why: `not sent: linear.x must be a number`.
+
+What follows from that:
+
+- **`sent: true` means the bridge took the frame.** It does not mean a node
+  received it or acted on it. ROS 2 does not say, and rosbridge does not ask.
+- **An approved message that fails the check is still sealed `delivered`.** The
+  gate seals the delivery to the projection. It is the projection that refuses
+  to put the message on the wire, after the seal. The ledger entry records that
+  a person allowed it, not that the robot got it.
+- **Cancelling a chain cancels the goal on the robot.** The projection sends
+  `cancel_action_goal` and waits up to five seconds for the action server to
+  say how it ended. In CI the turtle stops turning short of where it was sent.
+- **A goal outlives the node.** If the connection to the bridge drops, the
+  goal goes on: rosbridge does not cancel the goals of a client that
+  disconnects. A node-wide stop is [on the roadmap](ROADMAP.md#the-robot-itself).
+  This is not it.
+
+**The connection.** One WebSocket per projection, opened by the first
+operation that needs it. It is pinged every five seconds and given up after
+three intervals with nothing heard. An operation that was using it fails, and
+the next one opens a new one. It is never reopened while an operation is still
+running on it, because a goal sent twice is a robot moving twice.
+
+**rosbridge has no authentication.** Anyone who can reach its port can drive
+the robot without going through AURA. Keep it on loopback or a network only the
+node shares. `--header` adds headers to the WebSocket handshake, for a proxy in
+front of the bridge. Those headers cannot hold `${secret:…}` references yet,
+and asking for one is refused rather than sent as text.
+
+**What has been run.** CI's `ros` job builds an image with ROS 2 Jazzy,
+rosbridge and turtlesim (`scripts/ros_bridge/`). Against the robot in that
+image, it runs the client's live tests and then
+[`scripts/ros_bridge_check.py`](scripts/ros_bridge_check.py) with the built
+`aura` binary. That script checks that reads need no gate; that a held or
+denied velocity does not move the turtle and an approved one does; that a
+malformed message is not sent; that a service puts the turtle where it said;
+that a goal reaches its angle and a cancelled one stops short of it; and that
+the ledger holds exactly the six effects, which `aura verify` accepts. It was
+also run against three deliberately broken kernels, and each one failed it.
+Nothing here has driven a physical robot. Only turtlesim on Jazzy, with
+rosbridge 2.7.1, has been tried.
 
 ---
 
@@ -4127,6 +4262,7 @@ was exercised manually and works, but nothing stops a regression.
 | Planner + `aura do` | Natural-language goal → plan → gated execution | Hand-verified |
 | Explainability + replay | `aura why` (LLM-narrated), `aura replay` | Hand-verified |
 | Legacy OpenAPI projection | `aura connect` → operations as Expertises, four safeties | Tested (`projection` 61%) |
+| A robot's ROS 2 graph | `aura connect --ros` → topics, services and actions through rosbridge as Expertises: reads live, every effect gated, each message checked against its type before it is sent | Tested in CI against turtlesim on ROS 2 Jazzy, through the real binary (`rosbridge` 80.1%). No physical robot |
 | Federable registry | `aura publish/add/run`, Ed25519 + trust-on-first-use | Tested (`signing` 90%, `hub` 81%) |
 | Standard borders | MCP server, a signed A2A 1.0 Agent Card, OpenTelemetry export with GenAI inference spans | MCP tested in both protocol generations (`mcpsrv` 83.9%) and run against the official Go SDK in CI. The card is fetched, parsed and verified by the A2A reference SDK in CI; the A2A message protocol is not implemented. Spans are tested, and a real node's inference spans are checked against a collector the test controls; not sent to Jaeger or Tempo |
 | Node federation | `aura federate`, resolution across nodes | Tested (`fed` 87%) |
@@ -4213,35 +4349,40 @@ falls:
   | `config` | 100.0% | | `guard` | 83.6% |
   | `mcpwire` | 100.0% | | `seglog` | 82.8% |
   | `otel` | 93.5% | | `hub` | 81.2% |
-  | `infer` | 92.3% | | `identity` | 78.3% |
-  | `approvals` | 91.3% | | `wtsrv` | 78.1% |
-  | `signing` | 90.4% | | `lease` | 76.6% |
-  | `approver` | 90.0% | | `channel` | 76.5% |
-  | `sandbox` | 89.7% | | `ledger` | 76.4% |
-  | `mcpcli` | 88.2% | | `registry` | 70.6% |
-  | `mcpauth` | 88.0% | | `gateway` | 63.9% |
-  | `executor` | 87.5% | | `projection` | 58.6% |
+  | `infer` | 92.3% | | `rosbridge` | 80.1% |
+  | `approvals` | 91.3% | | `identity` | 78.3% |
+  | `signing` | 90.4% | | `wtsrv` | 78.1% |
+  | `approver` | 90.0% | | `lease` | 76.6% |
+  | `sandbox` | 89.7% | | `channel` | 76.5% |
+  | `mcpcli` | 88.2% | | `ledger` | 76.4% |
+  | `mcpauth` | 88.0% | | `registry` | 70.6% |
+  | `executor` | 87.8% | | `gateway` | 66.3% |
   | `a2a` | 86.8% | | `grammar` | 52.3% |
   | `fed` | 86.4% | | `store` | 50.6% |
-  | `wasmrt` | 86.3% | | `cmd/aura` | 20.8% |
-  | `broker` | 85.9% | | `demo` | 18.6% |
-  | `mcpsrv` | 83.9% | |  |  |
+  | `wasmrt` | 86.3% | | `projection` | 46.3% |
+  | `broker` | 85.9% | | `cmd/aura` | 20.5% |
+  | `mcpsrv` | 83.9% | | `demo` | 18.6% |
 
-  `internal/` overall is at **66.4%** and the whole module at **55.5%**. Three
+  `internal/` overall is at **65.2%** and the whole module at **55.2%**. Three
   packages hold both figures down, each for its own reason. `cmd/aura` is the
-  CLI — about 9,000 lines at 20.8% — exercised by running real nodes end to
+  CLI — about 9,000 lines at 20.5% — exercised by running real nodes end to
   end rather than by unit tests; `aura verify`'s core logic is the exception,
   tested directly (see [Security model](#security-model)). `demo` is the code
   behind `aura demo`, which CI runs whole and headless rather than piece by
-  piece. And two packages have no tests at all: `cmd/loadgen`, a load
-  generator, and `internal/spec`, which is generated constants.
+  piece. And three packages have no tests at all: `cmd/loadgen`, a load
+  generator; `internal/spec`, which is generated constants; and
+  `internal/rosbridge/rosfake`, the stand-in bridge other tests run against.
 
   These are re-measured rather than carried forward, because this table has
   drifted before and the drift always ran the same direction: a package grew,
   its tests did not, and the old number kept being quoted. Two still sit lower
-  than a reader might expect. `gateway` (63.9%) and `store` (50.6%) both carry
+  than a reader might expect. `gateway` (66.3%) and `store` (50.6%) both carry
   large accessor surfaces whose error paths are untested — the guarantees they
-  implement are covered thoroughly, the plumbing around them is not. `cmd/aura`
+  implement are covered thoroughly, the plumbing around them is not.
+  `projection` (46.3%) fell from 58.6% when the ROS host was added: that code
+  is exercised by the end-to-end tests in `gateway`, which drive it through a
+  real node, and Go counts what a test covers only in the test's own package.
+  `cmd/aura`
   is the honest outlier and always has been: it is argument parsing and output
   formatting over logic that is tested where it lives.
 

@@ -20,8 +20,13 @@ type connectRequest struct {
 	Name    string            `json:"name"`
 	BaseURL string            `json:"base_url"`
 	Headers map[string]string `json:"headers"`
-	Kind    string            `json:"kind"` // only "openapi" today
-	Spec    string            `json:"spec"` // raw document (JSON or YAML)
+	Kind    string            `json:"kind"` // "openapi" (the default) or "ros"
+	Spec    string            `json:"spec"` // raw document (JSON or YAML), for openapi
+
+	// For kind "ros": base_url is the bridge (ws://host:9090).
+	Only           []string          `json:"only,omitempty"`
+	ActionTypes    map[string]string `json:"action_types,omitempty"`
+	AskActionTypes bool              `json:"ask_action_types,omitempty"`
 }
 
 func (g *Gateway) connectProjection(w http.ResponseWriter, r *http.Request) {
@@ -30,11 +35,26 @@ func (g *Gateway) connectProjection(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "invalid json: " + err.Error()})
 		return
 	}
-	if req.Kind != "" && req.Kind != "openapi" {
+	var cfg *projection.Config
+	var err error
+	switch req.Kind {
+	case "", "openapi":
+		cfg, err = projection.ParseOpenAPI(req.Name, req.BaseURL, req.Headers, []byte(req.Spec))
+	case projection.KindROS:
+		// Asks the robot, so it can take a while; nothing on the robot changes.
+		cfg, err = projection.IntrospectROS(r.Context(), projection.ROSRequest{
+			Name: req.Name, URL: req.BaseURL, Headers: req.Headers, Only: req.Only,
+			ActionTypes: req.ActionTypes, AskActionTypes: req.AskActionTypes,
+		}, g.Log)
+		if err == nil {
+			// Connecting a robot again — after it gained a topic, say — must not
+			// quietly undo what an operator turned on, nor turn on anything new.
+			cfg.KeepModes(g.storedProjection(cfg.Name))
+		}
+	default:
 		writeJSON(w, 422, map[string]string{"error": "unsupported projection kind " + req.Kind})
 		return
 	}
-	cfg, err := projection.ParseOpenAPI(req.Name, req.BaseURL, req.Headers, []byte(req.Spec))
 	if err != nil {
 		writeJSON(w, 422, map[string]string{"error": err.Error()})
 		return
@@ -117,6 +137,12 @@ func (g *Gateway) promoteOperation(w http.ResponseWriter, r *http.Request) {
 	found := false
 	for i := range cfg.Ops {
 		if cfg.Ops[i].OpID == req.Op {
+			if req.Mode != projection.ModeDisabled {
+				if err := cfg.Ops[i].Usable(cfg.Kind); err != nil {
+					writeJSON(w, 409, map[string]string{"error": err.Error()})
+					return
+				}
+			}
 			cfg.Ops[i].Mode = req.Mode
 			found = true
 			break
@@ -131,6 +157,23 @@ func (g *Gateway) promoteOperation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, cfg)
+}
+
+// storedProjection is the saved config of that name, or nil.
+func (g *Gateway) storedProjection(name string) *projection.Config {
+	all, err := g.St.LoadProjections()
+	if err != nil {
+		return nil
+	}
+	raw, ok := all[name]
+	if !ok {
+		return nil
+	}
+	var c projection.Config
+	if json.Unmarshal(raw, &c) != nil {
+		return nil
+	}
+	return &c
 }
 
 func (g *Gateway) saveAndApply(cfg *projection.Config) error {

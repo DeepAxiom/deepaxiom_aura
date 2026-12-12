@@ -10,35 +10,59 @@ import (
 	"strings"
 )
 
-// cmdConnect — project an existing system's API as skills.
+// cmdConnect — project an existing system as Expertise: an HTTP API from its
+// OpenAPI document, or a robot from its ROS 2 graph.
 //
 //	aura connect --openapi <url|file> [--name crm] [--base-url http://...]
 //	             [--header "X-Api-Key: abc"] [--port 9080]
+//	aura connect --ros ws://robot:9090 [--name arm] [--only "/arm/*"]
+//	             [--action /arm/move=arm_msgs/action/Move] [--ask-action-types]
 func cmdConnect(args []string) {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	spec := fs.String("openapi", "", "OpenAPI spec: URL or local file (JSON/YAML)")
-	name := fs.String("name", "", "projection name (default: spec title)")
+	ros := fs.String("ros", "", "a robot's rosbridge: ws://host:9090")
+	name := fs.String("name", "", "projection name (default: spec title, or \"robot\")")
 	baseURL := fs.String("base-url", "", "API base URL (default: servers[0].url)")
 	port := fs.Int("port", 9080, "kernel port")
 	var headers headerFlags
 	fs.Var(&headers, "header", `extra header, repeatable: --header "K: V"`)
+	var only listFlag
+	fs.Var(&only, "only", `ROS: project only names matching this pattern, * is any run; repeatable`)
+	var actions headerFlags
+	fs.Var(&actions, "action", `ROS: name an action's type, repeatable: --action /name=pkg/action/Type`)
+	askTypes := fs.Bool("ask-action-types", false,
+		"ROS: ask rosapi for action types (on some releases, Jazzy among them, this brings rosapi down)")
 	_ = fs.Parse(args)
 
-	if *spec == "" {
-		fatal(fmt.Errorf("--openapi <url|file> is mandatory"))
-	}
-	raw, err := readSpec(*spec)
-	if err != nil {
-		fatal(err)
+	var body []byte
+	switch {
+	case *spec != "" && *ros != "":
+		fatal(fmt.Errorf("--openapi and --ros are two different things to connect; give one"))
+	case *ros != "":
+		body, _ = json.Marshal(map[string]any{
+			"kind": "ros", "name": *name, "base_url": *ros, "headers": headers.m,
+			"only": only, "action_types": actions.m, "ask_action_types": *askTypes,
+		})
+	case *spec != "":
+		raw, err := readSpec(*spec)
+		if err != nil {
+			fatal(err)
+		}
+		body, _ = json.Marshal(map[string]any{
+			"kind": "openapi", "name": *name, "base_url": *baseURL,
+			"headers": headers.m, "spec": string(raw),
+		})
+	default:
+		fatal(fmt.Errorf("give --openapi <url|file> or --ros ws://host:9090"))
 	}
 
-	body, _ := json.Marshal(map[string]any{
-		"kind": "openapi", "name": *name, "base_url": *baseURL,
-		"headers": headers.m, "spec": string(raw),
-	})
 	code, resp := postJSON(*port, "/v1/projections", body)
 	if code != 201 {
 		fatal(fmt.Errorf("kernel rejected the projection (%d): %s", code, resp["error"]))
+	}
+	if *ros != "" {
+		printROSProjection(resp)
+		return
 	}
 
 	ops, _ := resp["ops"].([]any)
@@ -59,6 +83,56 @@ func cmdConnect(args []string) {
 		fmt.Printf("    enable one:  aura promote %v <op> --mode dry-run\n", resp["name"])
 	}
 	fmt.Printf("  details:       aura projections\n")
+}
+
+// printROSProjection says what a robot turned into, one line per operation,
+// so the operator sees each thing that can act and that it is off.
+func printROSProjection(resp map[string]any) {
+	ops, _ := resp["ops"].([]any)
+	fmt.Printf("robot %q projected from %v: %d operations\n\n", resp["name"], resp["base_url"], len(ops))
+	acting := 0
+	for _, o := range ops {
+		op, ok := o.(map[string]any)
+		if !ok {
+			continue
+		}
+		mode := fmt.Sprint(op["mode"])
+		mark := map[string]string{"live": "●", "dry-run": "◐", "disabled": "○"}[mode]
+		note := ""
+		if w, _ := op["write"].(bool); w {
+			acting++
+			switch {
+			case op["type"] == nil || op["type"] == "":
+				note = "  type unknown: --action " + fmt.Sprint(op["path"]) + "=<pkg/action/Type>"
+			case op["shape"] == nil:
+				note = "  the robot did not describe this type"
+			}
+		}
+		typ := fmt.Sprint(op["type"])
+		if op["type"] == nil {
+			typ = "?"
+		}
+		fmt.Printf("  %s %-8s %-5v %-34v %s%s\n", mark, mode, op["method"], op["path"], typ, note)
+	}
+	fmt.Println()
+	if acting > 0 {
+		fmt.Printf("  %d that act on the robot are off. Turn one on, first without sending anything:\n", acting)
+		fmt.Printf("    aura promote %v <op> --mode dry-run\n", resp["name"])
+	}
+	fmt.Printf("  details: aura projections\n")
+}
+
+// listFlag is a repeatable flag whose values may also be comma-separated.
+type listFlag []string
+
+func (l *listFlag) String() string { return strings.Join(*l, ",") }
+func (l *listFlag) Set(v string) error {
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			*l = append(*l, p)
+		}
+	}
+	return nil
 }
 
 // cmdProjections — list projections and per-operation modes.
@@ -83,6 +157,12 @@ func cmdProjections(args []string) {
 		}
 		fmt.Printf("\n%s  →  %s\n", proj["name"], proj["base_url"])
 		ops, _ := proj["ops"].([]any)
+		width := 28
+		for _, o := range ops {
+			if op, ok := o.(map[string]any); ok && len(fmt.Sprint(op["op_id"])) > width {
+				width = len(fmt.Sprint(op["op_id"]))
+			}
+		}
 		for _, o := range ops {
 			op, ok := o.(map[string]any)
 			if !ok {
@@ -90,8 +170,11 @@ func cmdProjections(args []string) {
 			}
 			mode := fmt.Sprint(op["mode"])
 			mark := map[string]string{"live": "●", "dry-run": "◐", "disabled": "○"}[mode]
-			fmt.Printf("  %s %-9s %-28v %-6v %s\n",
-				mark, mode, op["op_id"], op["method"], op["path"])
+			line := fmt.Sprintf("  %s %-9s %-*v %-6v %v", mark, mode, width, op["op_id"], op["method"], op["path"])
+			if typ, _ := op["type"].(string); typ != "" {
+				line += "  " + typ // a ROS operation's interface type
+			}
+			fmt.Println(line)
 		}
 	}
 	fmt.Println()
@@ -132,9 +215,15 @@ type headerFlags struct{ m map[string]string }
 
 func (h *headerFlags) String() string { return "" }
 func (h *headerFlags) Set(v string) error {
-	k, val, ok := strings.Cut(v, ":")
+	sep := ":"
+	if strings.HasPrefix(v, "/") {
+		// --action /name=pkg/action/Type: a ROS name contains no "=" and
+		// starts with a slash; a header name does neither.
+		sep = "="
+	}
+	k, val, ok := strings.Cut(v, sep)
 	if !ok {
-		return fmt.Errorf("header must be \"Key: Value\"")
+		return fmt.Errorf("expected \"Key: Value\" (a header) or \"/name=pkg/action/Type\" (an action)")
 	}
 	if h.m == nil {
 		h.m = map[string]string{}

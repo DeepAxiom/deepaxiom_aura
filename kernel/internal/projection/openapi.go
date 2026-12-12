@@ -14,6 +14,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"aura/kernel/internal/rosbridge"
 )
 
 // Mode of a projected operation. Reads default to live; writes to disabled
@@ -39,9 +41,22 @@ type Op struct {
 	Mode    string  `json:"mode"`
 	Params  []Param `json:"params,omitempty"`
 	HasBody bool    `json:"has_body,omitempty"`
+
+	// The two below are a ROS projection's (see ros.go). There, Method is what
+	// the operation does to the robot's graph and Path is the name it does it
+	// to, so every surface that lists an OpenAPI operation lists these too.
+
+	// Type is the ROS interface type: `geometry_msgs/msg/Twist`.
+	Type string `json:"type,omitempty"`
+	// Shape is what a message of that type may contain, as the robot described
+	// it when the projection was connected.
+	Shape *rosbridge.Shape `json:"shape,omitempty"`
 }
 
 type Config struct {
+	// Kind is what was projected: empty for an OpenAPI document, which is what
+	// every config written before there was a second kind is, or KindROS.
+	Kind    string            `json:"kind,omitempty"`
 	Name    string            `json:"name"`
 	BaseURL string            `json:"base_url"`
 	Headers map[string]string `json:"headers,omitempty"`

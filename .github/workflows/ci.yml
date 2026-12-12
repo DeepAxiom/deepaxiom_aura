@@ -973,6 +973,50 @@ jobs:
           pkill -f 'aura up' || true
           pkill -f 'python main.py' || true
 
+  # The ROS projection against ROS 2 itself. Every other test of it runs against
+  # a stand-in bridge written from what a real one was seen to do; this is the
+  # real one — rosbridge and turtlesim on Jazzy, built from
+  # scripts/ros_bridge — with the real node in front of it. First the client's
+  # own live tests, then `aura connect --ros` end to end: the gate holds a
+  # velocity until a person approves, a denied one does not move the turtle, a
+  # message the bridge would drop silently is refused with a reason, a goal
+  # whose chain is cancelled stops on the robot, and the ledger says so.
+  ros:
+    name: ROS 2 — a real robot graph behind the node
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: kernel/go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: build the ROS 2 graph
+        run: docker build -t aura-ros-bridge scripts/ros_bridge
+      - name: start it
+        run: |
+          docker run -d --name ros -p 127.0.0.1:9090:9090 aura-ros-bridge
+          for i in $(seq 1 60); do
+            docker logs ros 2>&1 | grep -q "Rosbridge WebSocket server started" && break
+            sleep 1
+          done
+          docker logs ros 2>&1 | tail -5
+      - name: the client against a real bridge
+        working-directory: kernel
+        env:
+          AURA_ROSBRIDGE_URL: ws://127.0.0.1:9090
+        run: go test -count=1 -run Live -v ./internal/rosbridge/
+      - name: aura connect --ros, end to end
+        run: |
+          ( cd kernel && go build -o aura ./cmd/aura )
+          pip install websockets
+          python scripts/ros_bridge_check.py ./kernel/aura ws://127.0.0.1:9090 --port 9391
+      - name: what the robot said
+        if: failure()
+        run: docker logs ros 2>&1 | tail -80
+
   media:
     name: media subsystem (Go)
     runs-on: ubuntu-latest

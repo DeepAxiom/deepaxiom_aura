@@ -66,6 +66,26 @@ On `main`, in no tagged release yet.
   servers and a client built on the official Go SDK on both sides of a real
   node, and CI runs it. The login above is part of it: the protected server's
   refusal and metadata come from that SDK's bearer-token middleware.
+- **A robot's ROS 2 graph, through rosbridge.** `aura connect --ros
+  ws://robot:9090` reads the graph and projects it the way `--openapi` projects
+  an API. Each typed topic becomes a live `sensorial.ros.<robot>.read.*`
+  Expertise. A topic that some other node subscribes to can also be published
+  to (`motor.ros.<robot>.publish.*`), and every service and action becomes a
+  `motor` effect (`call.*`, `goal.*`). Every effect starts disabled and is
+  promoted one at a time. Each message is checked against its type, read from
+  the robot, before it is sent, because rosbridge drops a malformed message
+  without a word and wraps an integer that does not fit. A goal streams its
+  feedback, is `ok` only if it succeeded, and is cancelled on the robot when
+  its chain is cancelled. The bridge's own names and every node's parameter and
+  logging plumbing are left out unless `--only` names them. Action types are
+  given with `--action /name=pkg/action/Type`, because asking rosapi for them
+  crashes rosapi on ROS 2 Jazzy; `--ask-action-types` asks anyway. Connecting
+  again keeps the modes you set.
+- **A robot in CI.** The `ros` job builds ROS 2 Jazzy with rosbridge and
+  turtlesim (`scripts/ros_bridge/`), runs the client's live tests against it,
+  and drives the real binary through `scripts/ros_bridge_check.py`: gated and
+  denied velocities, a malformed message, a service, a goal to its end and one
+  cancelled halfway, then the ledger and `aura verify`.
 
 ### Changed
 
@@ -108,6 +128,24 @@ On `main`, in no tagged release yet.
 - A server built on that SDK stops a tool when its client hangs up only if it
   opted in (`PropagateRequestCancellation`). Against one that did not, the node
   hangs up and the tool runs on.
+- **No physical robot has been driven by `aura connect --ros`.** Every run was
+  against turtlesim on ROS 2 Jazzy, behind rosbridge 2.7.1. No other
+  distribution, and no other rosbridge, has been tried.
+- Only rosbridge, and only its JSON: no CBOR or binary frames, no DDS or Zenoh
+  without the bridge. Sensor topics at camera rates have not been tried and
+  would not fit.
+- A publish is not acknowledged by ROS 2 or by rosbridge. `sent: true` says the
+  bridge took the frame, not that a node acted on it.
+- A message a person approved and the type check then refused is still sealed
+  `delivered`: the seal is on the delivery to the projection, which refuses to
+  send it afterwards.
+- A goal goes on if the connection to the bridge drops. rosbridge does not
+  cancel a departed client's goals, and there is no node-wide stop yet.
+- rosbridge has no authentication of its own. Headers for a proxy in front of
+  it can be given, but cannot reference stored secrets yet.
+- The UI's projections view knows only OpenAPI projections.
+- The `ros` CI job has not yet run on GitHub. Its steps have been run by hand,
+  locally, against an image built from the same Dockerfile.
 
 ## [0.5.0]
 

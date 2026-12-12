@@ -117,10 +117,12 @@ every decision and the actuator.
 
 **Read this before the rest.** Today it is the decision layer, with the
 evidence built in. It has not driven a physical robot in anything this
-repository tests, and the bridge to a robot's middleware is the
-[first item on the roadmap](ROADMAP.md#the-robot-itself), not something that
-exists. It is not a hard-real-time controller and will not become one: the
-servo loop stays on the robot. What AURA controls is what that controller is
+repository tests. It reaches a robot's middleware, ROS 2, through rosbridge:
+`aura connect --ros` projects topics, services and actions with every effect
+gated, and CI runs it against a simulated turtle, not a machine. What else a
+robot needs is [the roadmap](ROADMAP.md#the-robot-itself). It is not a
+hard-real-time controller and will not become one: the servo loop stays on the
+robot. What AURA controls is what that controller is
 *asked* to do, and what the record says it did.
 
 Everything below is built and tested unless it says otherwise.
@@ -179,7 +181,7 @@ text**, in an end-to-end run against a real node.
 | Causal event log | 1.5M events/s on append-only segments against SQLite's 27k at matched durability. |
 | A dead node replaced by its standby | 21–118 ms from kill to answering again, Linux, same host. `scripts/failover_e2e.py`. |
 | Per-session queues and coalescing under load | **Not measured.** Tested for correctness; the existing load generator has no slow consumer and one envelope per message, so it shows neither. |
-| Perception → decision → effect on a robot | **Not measured.** There is no robot in the loop yet. |
+| Perception → decision → effect on a robot | **Not measured.** There is no physical robot in the loop yet. |
 
 ---
 
@@ -380,8 +382,8 @@ under which policy, and whether the chain verifies.
 |---|---|
 | **Tested** | Streaming envelopes with per-edge QoS over WebSocket and QUIC · per-session dispatch and load-aware replicas · the gate as a kernel invariant · signed approver identity over what they were shown · the ledger and offline verification · scoped credentials and the credential broker · witness log and its monitor · cancellation · session resume · standby takeover · deterministic replay and effect-level regression · period audit reports · trace context and live span export · reported token usage · read-only watchers with tickets and history · typed ports with compiled grammars · the MCP border both ways · Wasm Expertise in a real sandbox · Postgres CDC · verifiable backup and restore · signing-key rotation |
 | **Hand-verified** | Voice with barge-in · the planner (`aura do`) · `aura why` · ML-BOM |
-| **Tested against stand-ins only** | The shared inference server · the in-process KV state cache · the planner grammar (no llama.cpp in CI) · hardware video encoders (never run) |
-| **Not yet** | A bridge to a robot's middleware · a node-wide stop · binary frames for sensor data · surviving the loss of the machine · containment for `format: source` · TEE evidence beyond `bound` · published SDKs and container image |
+| **Tested against stand-ins only** | The shared inference server · the in-process KV state cache · the planner grammar (no llama.cpp in CI) · hardware video encoders (never run) · the ROS 2 bridge (a real rosbridge in front of turtlesim, no physical robot) |
+| **Not yet** | A node-wide stop · binary frames for sensor data · surviving the loss of the machine · containment for `format: source` · TEE evidence beyond `bound` · published SDKs and container image |
 
 A 67-check conformance suite runs the kernel over the wire, and separate CI
 jobs prove the ledger detects tampering by editing a real database behind a

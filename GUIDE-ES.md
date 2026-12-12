@@ -16,8 +16,9 @@ funciona en una máquina que puede no tener red.
 
 **Qué es hoy, con precisión.** La capa de decisión, con la evidencia
 incorporada. Todavía no ha conducido un robot físico en nada de lo que este
-repositorio prueba, y no tiene puente al middleware de un robot; [el
-roadmap](ROADMAP-ES.md) empieza por ahí. Lo que existe es la parte difícil de
+repositorio prueba. Su puente al middleware de un robot, ROS 2 a través de
+rosbridge, solo se ha corrido contra una tortuga simulada; [el
+roadmap](ROADMAP-ES.md) empieza por lo que falta. Lo que existe es la parte difícil de
 agregar después:
 
 - **La conexión, no la ejecución, es la unidad de trabajo.** Un sensor no
@@ -174,7 +175,7 @@ madurez. Un mapa honesto de dónde encaja:
 
 | Si necesitas | Usa | Dónde está AURA |
 |---|---|---|
-| Sensores, actuadores, lazos de control, transformadas | **ROS 2** y los controladores del propio robot | Ni reemplazo ni competencia: esa es la capa de abajo. AURA todavía no tiene puente hacia ella — es el [primer punto del roadmap](ROADMAP-ES.md#el-robot-en-sí) — y nunca va a correr el lazo de servo. |
+| Sensores, actuadores, lazos de control, transformadas | **ROS 2** y los controladores del propio robot | Ni reemplazo ni competencia: esa es la capa de abajo. AURA llega a ella a través de rosbridge ([`aura connect --ros`](#un-robot-ros-2-a-través-de-rosbridge), probado solo contra una tortuga simulada), y nunca va a correr el lazo de servo. |
 | Un ejecutivo de tiempo real duro | **Un RTOS, un kernel Linux de tiempo real, el firmware del controlador** | Esto no. Un proceso Go ruteando envelopes es el nivel correcto para una decisión y el equivocado para un lazo a 1 kHz. |
 | Servir un modelo lo más rápido posible | **llama.cpp server, vLLM, Triton, TensorRT** | Los usa en vez de reemplazarlos: un Expertise es cliente de lo que sirva los pesos, y desde 0.4 todos los de primera parte pueden compartir un solo servidor. Lo que AURA agrega es qué modelo, atestiguado, bajo la policy de quién. |
 | Agentes de voz en tiempo real en producción | **LiveKit Agents, Pipecat** | Mucha menos madurez. La voz aquí es reconocimiento por lotes decodificado repetidamente; el modo incremental es opcional y no redujo la latencia al medirlo. |
@@ -254,8 +255,9 @@ dónde va; el segundo es donde ya corre.
 - **La capa de decisión de un robot.** La percepción como Expertises
   `sensorial`, los modelos que deciden como `cognitive`, cada orden a un
   actuador como `motor` — gateada por policy, sellada con el modelo y el
-  fotograma que la argumentaron. *Necesita el puente al middleware, que no está
-  construido.*
+  fotograma que la argumentaron. *El puente existe y solo se ha corrido contra
+  una tortuga simulada. Sellar el fotograma sobre el que se tomó una decisión
+  no está construido.*
 - **Una máquina supervisada.** Una persona aprueba una clase de acción desde un
   teléfono; su firma, sobre lo que se le mostró, queda en la entry del ledger.
   Funciona hoy para cualquier efecto que un nodo pueda gatear.
@@ -646,6 +648,7 @@ no `aura chat "test" --graph echo` (esto último manda los flags como parte del 
 | Comando | Propósito |
 |---|---|
 | `aura connect --openapi <url\|archivo> [--name x] [--base-url y] [--header "K: V"]` | Introspecciona una API y proyecta sus operaciones como Expertises. |
+| `aura connect --ros ws://host:9090 [--name x] [--only "/arm/*"] [--action /nombre=pkg/action/Tipo] [--ask-action-types] [--header "K: V"]` | Lee el grafo ROS 2 de un robot a través de rosbridge y proyecta sus tópicos, servicios y acciones como Expertises. Ver [Un robot](#un-robot-ros-2-a-través-de-rosbridge). |
 | `aura observe --target <url> [--port 8080] [--out observed.jsonl]` | Hace de proxy de un sistema en marcha y graba la forma de su tráfico. |
 | `aura generate connector --from <grabación> --name <nombre> [--base-url y]` | Convierte una grabación en un spec de conector, para revisar. |
 | `aura projections [--port 9080]` | Lista las proyecciones y el modo de cada operación. |
@@ -1528,6 +1531,143 @@ columns, lsn }`, uno por fila cambiada) hasta que la sesión lo cancela.
 la base. El DSN se lee de `PG_CDC_DSN`, no de un campo `config` —
 los valores de `config` se pueden leer vía `GET /v1/skills/config`, y una
 cadena de conexión lleva una contraseña.
+
+### Un robot: ROS 2 a través de rosbridge
+
+El software de un robot ya habla ROS 2, y la mayoría de los robots ROS 2 pueden
+correr [rosbridge](https://github.com/RobotWebTools/rosbridge_suite), que pone
+el grafo detrás de un WebSocket. `aura connect --ros` lee el grafo a través de
+él y lo proyecta igual que `--openapi` proyecta una API. Esta es la salida real,
+de CI, contra turtlesim:
+
+```text
+$ aura connect --ros ws://127.0.0.1:9090 --name turtle
+robot "turtle" projected from ws://127.0.0.1:9090: 12 operations
+
+  ● live     SUB   /turtle1/cmd_vel                   geometry_msgs/msg/Twist
+  ○ disabled PUB   /turtle1/cmd_vel                   geometry_msgs/msg/Twist
+  ● live     SUB   /turtle1/color_sensor              turtlesim/msg/Color
+  ● live     SUB   /turtle1/pose                      turtlesim/msg/Pose
+  ○ disabled CALL  /clear                             std_srvs/srv/Empty
+  ○ disabled CALL  /kill                              turtlesim/srv/Kill
+  ○ disabled CALL  /reset                             std_srvs/srv/Empty
+  ○ disabled CALL  /spawn                             turtlesim/srv/Spawn
+  ○ disabled CALL  /turtle1/set_pen                   turtlesim/srv/SetPen
+  ○ disabled CALL  /turtle1/teleport_absolute         turtlesim/srv/TeleportAbsolute
+  ○ disabled CALL  /turtle1/teleport_relative         turtlesim/srv/TeleportRelative
+  ○ disabled GOAL  /turtle1/rotate_absolute           ?  type unknown: --action /turtle1/rotate_absolute=<pkg/action/Type>
+
+  9 that act on the robot are off. Turn one on, first without sending anything:
+    aura promote turtle <op> --mode dry-run
+  details: aura projections
+```
+
+| En el grafo | Operación | Capacidad | Empieza |
+|---|---|---|---|
+| Un tópico con tipo | `SUB`, leerlo | `sensorial.ros.<robot>.read.<nombre>` | live |
+| Un tópico al que se suscribe algún nodo que no es el bridge | `PUB`, publicar en él | `motor.ros.<robot>.publish.<nombre>` | disabled |
+| Un servicio | `CALL` | `motor.ros.<robot>.call.<nombre>` | disabled |
+| Una acción | `GOAL`, mandar un goal y acompañarlo | `motor.ros.<robot>.goal.<nombre>` | disabled |
+
+Todo servicio es `motor`. ROS no dice qué servicios solo miran, y `/reset` se
+lee como una consulta. Un tópico que nadie escucha no recibe `PUB`: la pose de
+arriba la publica turtlesim y no la lee nadie más, así que no hay a quién
+mandársela.
+
+Quedan fuera salvo que los pidas: los nombres propios del bridge (`/rosapi/*`,
+`/client_count`, `/connected_clients`) y lo que todo nodo ROS 2 lleva haga lo
+que haga, que es `/rosout`, `/parameter_events` y los servicios de parámetros y
+de descripción de tipos de cada nodo. Si no, un robot de cinco nodos mostraría
+cuarenta operaciones que no son para lo que está, y `set_parameters` es poder
+real sobre un nodo. `--only` acota la proyección a los nombres que calzan con un
+patrón (`*` es cualquier tramo de caracteres, barras incluidas, así que
+`--only "/arm/*"` significa el brazo). Un patrón que nombra algo de lo que queda
+fuera lo trae.
+
+**Los tipos de las acciones los nombras tú.** rosbridge conoce el tipo de una
+acción preguntándole a rosapi, y en ROS 2 Jazzy esa sola pregunta
+(`/rosapi/action_type`) tumba a rosapi. Todos los servicios de rosapi
+desaparecen hasta que el bridge se reinicia. Esto se vio en el robot real, no
+se leyó en ninguna parte. Por eso, por defecto, los tipos no se preguntan: una
+acción aparece con `?`, y promoverla se rechaza con `409`, nombrando la opción
+que lo arregla:
+
+```text
+aura connect --ros ws://127.0.0.1:9090 --name turtle \
+    --action /turtle1/rotate_absolute=turtlesim/action/RotateAbsolute
+```
+
+`--ask-action-types` le pregunta a rosapi de todos modos, para una versión en
+la que funcione. Conectar de nuevo conserva cada modo que fijaste, para cada
+operación cuyo nombre, clase y tipo no cambiaron.
+
+**Llamarlas** usa el mismo `std/api-request@1` que cualquier proyección: el
+mensaje va en `body`, las opciones en `query`.
+
+| Operación | Opciones en `query` | Qué vuelve |
+|---|---|---|
+| `SUB` | `count` (por defecto 1; 0 es hasta que se cancele), `throttle_ms`, `timeout_ms` (por defecto 5000 para un mensaje) | `{ok, body: <mensaje>}` por cada mensaje, y luego `{done}` cuando `count` no es 1 |
+| `PUB` | ninguna | `{ok, body: {sent: true}}` |
+| `CALL` | ninguna, y el deadline del request va al bridge como su timeout | `{ok, body: <respuesta>}`, u `ok: false` con la frase del propio servicio |
+| `GOAL` | `feedback_ms`, como mucho un feedback cada tanto | `{ok, body: {status: "executing", feedback}}` mientras corre, y luego `{ok, body: {status, result}}` |
+
+Un goal es `ok` solo si tuvo éxito. Uno abortado o cancelado vuelve con
+`ok: false` y el estado que dio el servidor de la acción (`the goal ended
+aborted`).
+
+**Lo que el bridge no revisa, lo revisa la proyección.** rosbridge nunca
+responde a un publish. Un mensaje que no calza con su tipo se descarta, y el
+único rastro es una línea en el log del propio bridge. Un número demasiado
+grande para su campo, en cambio, da la vuelta: 300 enviado a un `uint8` llega
+como 44. Por eso cada mensaje se revisa contra el tipo antes de enviarlo, con
+la definición del tipo leída del robot al conectar: sin campos desconocidos,
+sin `null`, un número donde va un número, un entero dentro del rango de su tipo
+y sin punto decimal, un arreglo de largo fijo con ese largo, base64 solo donde
+el campo lo acepta. Uno que no pasa no se envía, y dice por qué:
+`not sent: linear.x must be a number`.
+
+Lo que se sigue de eso:
+
+- **`sent: true` significa que el bridge tomó el frame.** No significa que un
+  nodo lo recibió ni que actuó. ROS 2 no lo dice, y rosbridge no lo pregunta.
+- **Un mensaje aprobado que no pasa la revisión igual queda sellado
+  `delivered`.** El gate sella la entrega a la proyección. Es la proyección la
+  que se niega a poner el mensaje en el cable, después del sello. La entrada
+  del ledger registra que una persona lo permitió, no que el robot lo recibió.
+- **Cancelar una cadena cancela el goal en el robot.** La proyección envía
+  `cancel_action_goal` y espera hasta cinco segundos a que el servidor de la
+  acción diga cómo terminó. En CI la tortuga deja de girar antes de llegar a
+  donde la mandaron.
+- **Un goal sobrevive al nodo.** Si la conexión con el bridge se cae, el goal
+  sigue: rosbridge no cancela los goals de un cliente que se desconecta. Un
+  paro a nivel de nodo está [en el roadmap](ROADMAP-ES.md#el-robot-en-sí). Esto
+  no lo es.
+
+**La conexión.** Un WebSocket por proyección, abierto por la primera operación
+que lo necesita. Se le hace ping cada cinco segundos y se da por perdido tras
+tres intervalos sin oír nada. Una operación que lo estaba usando falla, y la
+siguiente abre uno nuevo. Nunca se reabre mientras una operación sigue
+corriendo sobre él, porque un goal enviado dos veces es un robot que se mueve
+dos veces.
+
+**rosbridge no tiene autenticación.** Cualquiera que llegue a su puerto puede
+manejar el robot sin pasar por AURA. Déjalo en loopback o en una red que solo
+comparta el nodo. `--header` agrega headers al handshake del WebSocket, para un
+proxy delante del bridge. Esos headers todavía no pueden llevar referencias
+`${secret:…}`, y pedir una se rechaza en vez de enviarse como texto.
+
+**Lo que se ha corrido.** El job `ros` de CI construye una imagen con ROS 2
+Jazzy, rosbridge y turtlesim (`scripts/ros_bridge/`). Contra el robot de esa
+imagen corre los tests en vivo del cliente y luego
+[`scripts/ros_bridge_check.py`](scripts/ros_bridge_check.py) con el binario
+`aura` construido. Ese script revisa que las lecturas no necesitan gate; que una
+velocidad retenida o denegada no mueve la tortuga y una aprobada sí; que un
+mensaje mal formado no se envía; que un servicio deja la tortuga donde dijo;
+que un goal llega a su ángulo y uno cancelado se queda corto; y que el ledger
+tiene exactamente los seis efectos, y `aura verify` lo acepta. También se corrió
+contra tres kernels rotos a propósito, y cada uno lo reprobó. Nada de esto ha
+manejado un robot físico. Solo se ha probado turtlesim en Jazzy, con rosbridge
+2.7.1.
 
 ---
 
@@ -3990,6 +4130,7 @@ regresión.
 | Planner + `aura do` | Objetivo en lenguaje natural → plan → ejecución con puertas | Verificado a mano |
 | Explicabilidad + replay | `aura why` (narrado por LLM), `aura replay` | Verificado a mano |
 | Proyección OpenAPI legacy | `aura connect` → operaciones como Expertises, cuatro salvaguardas | Con tests (`projection` 61%) |
+| El grafo ROS 2 de un robot | `aura connect --ros` → tópicos, servicios y acciones a través de rosbridge como Expertises: lecturas en vivo, todo efecto gateado, cada mensaje revisado contra su tipo antes de enviarse | Con tests en CI contra turtlesim en ROS 2 Jazzy, a través del binario real (`rosbridge` 80,1%). Ningún robot físico |
 | Registro federable | `aura publish/add/run`, Ed25519 + trust-on-first-use | Con tests (`signing` 90%, `hub` 81%) |
 | Fronteras estándar | Servidor MCP, una tarjeta de agente A2A 1.0 firmada, exportación OpenTelemetry con spans de inferencia GenAI | MCP con tests en las dos generaciones del protocolo (`mcpsrv` 83.9%) y corrido contra el SDK oficial de Go en CI. La tarjeta la descarga, interpreta y verifica el SDK de referencia de A2A en CI; el protocolo de mensajes A2A no está implementado. Los spans tienen tests, y los de inferencia de un nodo real se revisan contra un colector que controla la prueba; no se han enviado a Jaeger ni a Tempo |
 | Federación de nodos | `aura federate`, resolución entre nodos | Con tests (`fed` 87%) |
@@ -4071,37 +4212,41 @@ cae la línea:
   | `config` | 100,0% | | `guard` | 83,6% |
   | `mcpwire` | 100,0% | | `seglog` | 82,8% |
   | `otel` | 93,5% | | `hub` | 81,2% |
-  | `infer` | 92,3% | | `identity` | 78,3% |
-  | `approvals` | 91,3% | | `wtsrv` | 78,1% |
-  | `signing` | 90,4% | | `lease` | 76,6% |
-  | `approver` | 90,0% | | `channel` | 76,5% |
-  | `sandbox` | 89,7% | | `ledger` | 76,4% |
-  | `mcpcli` | 88,2% | | `registry` | 70,6% |
-  | `mcpauth` | 88,0% | | `gateway` | 63,9% |
-  | `executor` | 87,5% | | `projection` | 58,6% |
+  | `infer` | 92,3% | | `rosbridge` | 80,1% |
+  | `approvals` | 91,3% | | `identity` | 78,3% |
+  | `signing` | 90,4% | | `wtsrv` | 78,1% |
+  | `approver` | 90,0% | | `lease` | 76,6% |
+  | `sandbox` | 89,7% | | `channel` | 76,5% |
+  | `mcpcli` | 88,2% | | `ledger` | 76,4% |
+  | `mcpauth` | 88,0% | | `registry` | 70,6% |
+  | `executor` | 87,8% | | `gateway` | 66,3% |
   | `a2a` | 86,8% | | `grammar` | 52,3% |
   | `fed` | 86,4% | | `store` | 50,6% |
-  | `wasmrt` | 86,3% | | `cmd/aura` | 20,8% |
-  | `broker` | 85,9% | | `demo` | 18,6% |
-  | `mcpsrv` | 83,9% | |  |  |
+  | `wasmrt` | 86,3% | | `projection` | 46,3% |
+  | `broker` | 85,9% | | `cmd/aura` | 20,5% |
+  | `mcpsrv` | 83,9% | | `demo` | 18,6% |
 
-  `internal/` está en **66,4%** y el módulo entero en **55,5%**. Tres paquetes
+  `internal/` está en **65,2%** y el módulo entero en **55,2%**. Tres paquetes
   empujan las dos cifras hacia abajo, cada uno por su razón. `cmd/aura` es la
-  CLI — unas 9.000 líneas al 20,8% — que se prueba levantando nodos de verdad y
+  CLI — unas 9.000 líneas al 20,5% — que se prueba levantando nodos de verdad y
   no con tests unitarios; la lógica central de `aura verify` es la excepción,
   probada directamente (ver [Modelo de seguridad](#modelo-de-seguridad)).
   `demo` es el código detrás de `aura demo`, que CI corre entero y sin pantalla
-  en vez de pieza por pieza. Y dos paquetes no tienen ningún test:
-  `cmd/loadgen`, un generador de carga, e `internal/spec`, que son constantes
-  generadas.
+  en vez de pieza por pieza. Y tres paquetes no tienen ningún test:
+  `cmd/loadgen`, un generador de carga; `internal/spec`, que son constantes
+  generadas; e `internal/rosbridge/rosfake`, el bridge de mentira contra el que
+  corren otros tests.
 
   Los números de arriba están medidos, no arrastrados, porque esta tabla ya ha
   derivado antes y la deriva siempre fue en la misma dirección: un paquete
   crecía, sus tests no, y se seguía citando el número viejo. Dos siguen más
-  bajos de lo que un lector esperaría. `gateway` (63,9%) y `store` (50,6%)
+  bajos de lo que un lector esperaría. `gateway` (66,3%) y `store` (50,6%)
   cargan superficies de accesores grandes cuyos caminos de error no están
   probados — las garantías que implementan sí lo están, la fontanería
-  alrededor no. `cmd/aura` es el outlier honesto y siempre lo ha sido: es parseo
+  alrededor no. `projection` (46,3%) bajó desde 58,6% cuando se agregó el host
+  de ROS: ese código lo ejercitan los tests de punta a punta de `gateway`, que
+  lo manejan a través de un nodo real, y Go cuenta lo que cubre un test solo en
+  el paquete del propio test. `cmd/aura` es el outlier honesto y siempre lo ha sido: es parseo
   de argumentos y formateo de salida sobre lógica que está probada donde vive.
 
   La UI sí tiene suite, y cubre las capas donde un error alcanza al kernel o

@@ -40,6 +40,8 @@ type Host struct {
 	wg       sync.WaitGroup
 	client   *http.Client
 	secrets  Secrets
+	// ros is the link to the robot's bridge, for a ROS projection.
+	ros *rosLink
 }
 
 // Manager owns all running projection hosts on this node.
@@ -75,6 +77,9 @@ func (m *Manager) Apply(cfg Config) {
 		client:  &http.Client{Timeout: 30 * time.Second},
 		secrets: m.Secrets,
 	}
+	if cfg.Kind == KindROS {
+		h.ros = &rosLink{url: cfg.BaseURL, header: httpHeader(cfg.Headers), log: m.Log}
+	}
 	m.hosts[cfg.Name] = h
 	h.start()
 }
@@ -95,7 +100,13 @@ func (h *Host) stop() {
 	if h.cancel != nil {
 		h.cancel()
 	}
+	// Cancelling first and waiting second is what lets a goal under way be
+	// cancelled on the robot before its link is closed: a bridge that loses a
+	// client lets that client's goals run on.
 	h.wg.Wait()
+	if h.ros != nil {
+		h.ros.close()
+	}
 }
 
 func (h *Host) manifest(op Op) map[string]any {
@@ -153,7 +164,11 @@ func (h *Host) serveOp(ctx context.Context, op Op) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := h.session(ctx, op); err != nil && ctx.Err() == nil {
+		session := h.session
+		if h.cfg.Kind == KindROS {
+			session = h.rosSession
+		}
+		if err := session(ctx, op); err != nil && ctx.Err() == nil {
 			h.log.Debug("projection op reconnecting", "op", op.OpID, "err", err)
 		}
 		select {
